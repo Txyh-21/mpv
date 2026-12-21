@@ -61,7 +61,7 @@ local user_opts = {
     floatingalpha = 105,          -- alpha of the floating layout background
     tracknumberswidth = 35,       -- width for track number labels (0 = icon only)
     greenandgrumpy = false,     -- disable santa hat
-    chapter_fmt = "Chapter: %s", -- chapter print format for seekbar-hover. "no" to disable
+    chapter_fmt = "章节: %s", -- chapter print format for seekbar-hover. "no" to disable
     unicodeminus = false,       -- whether to use the Unicode minus sign character
     icon_style = "layout",      -- icon style: layout/classic/fluent
 
@@ -2666,9 +2666,9 @@ local function osc_init()
         end
         local min = math.floor(dmx_cache / 60)
         local sec = math.floor(dmx_cache % 60) -- don't round e.g. 59.9 to 60
-        return "Cache: " .. (min > 0 and
-            string.format("%sm%02.0fs", min, sec) or
-            string.format("%3.0fs", sec))
+        return "缓存: " .. (min > 0 and
+            string.format("%s分%02.0f秒", min, sec) or
+            string.format("%3.0f秒", sec))
     end
 
     -- volume
@@ -3124,7 +3124,7 @@ local function render_logo()
         ass:new_event()
         ass:pos(display_w / 2, icon_y + 65)
         ass:an(8)
-        ass:append("Drop files or URLs to play here.")
+        ass:append("将文件或链接拖放到此处播放。")
     end
     set_osd(state.logo_osd, display_w, display_h, ass.text, -1000)
 end
@@ -3378,7 +3378,8 @@ local function visibility_mode(mode, no_osd)
     mp.set_property_native("user-data/osc/visibility", mode)
 
     if not no_osd and tonumber(mp.get_property("osd-level")) >= 1 then
-        mp.osd_message("OSC visibility: " .. mode)
+        local mode_labels = { auto = "自动", always = "始终显示", never = "从不显示" }
+        mp.osd_message("OSC 可见性: " .. (mode_labels[mode] or mode))
     end
 
     -- Reset the input state on a mode change. The input state will be
@@ -3411,7 +3412,8 @@ local function idlescreen_visibility(mode, no_osd)
     mp.set_property_native("user-data/osc/idlescreen", user_opts.idlescreen)
 
     if not no_osd and tonumber(mp.get_property("osd-level")) >= 1 then
-        mp.osd_message("OSC logo visibility: " .. tostring(mode))
+        local mode_labels = { yes = "显示", no = "隐藏" }
+        mp.osd_message("OSC 徽标可见性: " .. (mode_labels[mode] or tostring(mode)))
     end
 
     request_tick()

@@ -620,11 +620,11 @@ local function sorted_keys(t, comp_fn)
 end
 
 local function scroll_hint(search)
-    local hint = format("(hint: scroll with %s/%s", o.key_scroll_up, o.key_scroll_down)
+    local hint = format("（提示：按 %s/%s 滚动", o.key_scroll_up, o.key_scroll_down)
     if search then
-        hint = hint .. " and search with " .. o.key_search
+        hint = hint .. "，按 " .. o.key_search .. " 搜索"
     end
-    hint = hint .. ")"
+    hint = hint .. "）"
     if not o.use_ass then return " " .. hint end
     return format(" {\\fs%s}%s{\\fs%s}", font_size * 0.66, hint, font_size)
 end
@@ -678,17 +678,19 @@ local function append_perfdata(header, s, dedicated_page)
     local h = dedicated_page and header or s
     h[#h+1] = format("%s%s%s%s%s%s%s%s",
                      dedicated_page and "" or o.nl, dedicated_page and "" or o.indent,
-                     bold("Frame Timings:"), o.prefix_sep, font_small,
-                     "(last/average/peak μs)", font_normal,
+                     bold("帧耗时:"), o.prefix_sep, font_small,
+                     "(最近/平均/峰值 μs)", font_normal,
                      dedicated_page and scroll_hint() or "")
 
+    local frame_names = { fresh = "新帧", redraw = "重绘", static = "静态" }
     for _,frame in ipairs(sorted_keys(vo_p)) do  -- ensure fixed display order
         local data = vo_p[frame]
+        local frame_label = frame_names[frame] or frame:gsub("^%l", string.upper)
         local f = "%s%s%s%s%s / %s / %s %s%s%s%s%s%s"
 
         if dedicated_page then
             s[#s+1] = format("%s%s%s:", o.nl, o.indent,
-                             bold(frame:gsub("^%l", string.upper)))
+                             bold(frame_label))
 
             for _, pass in ipairs(data) do
                 s[#s+1] = format(f, o.nl, o.indent, o.indent,
@@ -710,13 +712,13 @@ local function append_perfdata(header, s, dedicated_page)
             s[#s+1] = format(f, o.nl, o.indent, o.indent,
                              font_mono, pp(last_s[frame]),
                              pp(avg_s[frame]), pp(peak_s[frame]),
-                             o.prefix_sep, bold("Total"), font, "", "", "")
+                             o.prefix_sep, bold("总计"), font, "", "", "")
         else
             -- for the simplified view, we just print the sum of each pass
             s[#s+1] = format(f, o.nl, o.indent, o.indent, font_mono,
                             pp(last_s[frame]), pp(avg_s[frame]), pp(peak_s[frame]),
                             "", "", font, o.prefix_sep, o.prefix_sep,
-                            frame:gsub("^%l", string.upper))
+                            frame_label)
         end
     end
 end
@@ -751,13 +753,13 @@ local function cmd_subject(cmd)
     sname = tok == "script_message_to" and cmd:match(TOKEN)
          or tok == "script_binding" and cmd:match(TOKEN .. "/")
     if sname and sname ~= "" then
-        return "script: " .. sname
+        return "脚本: " .. sname
     end
 
     -- return the first sub-word of tok which is not a useless prefix
     repeat subw, tok = tok:match("([^_]*)_?(.*)")
     until tok == "" or not name_prefixes[subw]
-    return subw:len() > 1 and subw or "[unknown]"
+    return subw:len() > 1 and subw or "[未知]"
 end
 
 -- key names are valid UTF-8, ascii7 except maybe the last/only codepoint.
@@ -880,22 +882,22 @@ local function append_display_sync(s)
         return
     end
 
-    local vspeed = append_property(s, "video-speed-correction", {prefix="DS:"})
+    local vspeed = append_property(s, "video-speed-correction", {prefix="显示同步:"})
     if vspeed then
         append_property(s, "audio-speed-correction",
                         {prefix="/", nl="", indent=" ", prefix_sep=" ", no_prefix_markup=true})
     else
         append_property(s, "audio-speed-correction",
-                        {prefix="DS:" .. o.prefix_sep .. " - / ", prefix_sep=""})
+                        {prefix="显示同步:" .. o.prefix_sep .. " - / ", prefix_sep=""})
     end
 
-    append_property(s, "mistimed-frame-count", {prefix="Mistimed:", nl="",
+    append_property(s, "mistimed-frame-count", {prefix="错时帧:", nl="",
                                                 indent=o.prefix_sep .. o.prefix_sep})
-    append_property(s, "vo-delayed-frame-count", {prefix="Delayed:", nl="",
+    append_property(s, "vo-delayed-frame-count", {prefix="延迟帧:", nl="",
                                                   indent=o.prefix_sep .. o.prefix_sep})
 
-    local vr = append_property(s, "vsync-ratio", {prefix="VSync Ratio:"})
-    append_property(s, "vsync-jitter", {prefix="VSync Jitter:",
+    local vr = append_property(s, "vsync-ratio", {prefix="垂直同步比率:"})
+    append_property(s, "vsync-jitter", {prefix="垂直同步抖动:",
                         nl=vr and "" or o.nl,
                         indent=vr and o.prefix_sep .. o.prefix_sep})
 end
@@ -908,7 +910,7 @@ local function append_filters(s, prop, prefix)
     for _,f in ipairs(mp.get_property_native(prop, {})) do
         local n = f.name
         if f.enabled ~= nil and not f.enabled then
-            n = n .. " (disabled)"
+            n = n .. " (已禁用)"
         end
 
         if f.label ~= nil then
@@ -948,14 +950,14 @@ end
 
 
 local function add_file(s, print_cache, print_tags)
-    append(s, "", {prefix="File:", nl="", indent=""})
+    append(s, "", {prefix="文件:", nl="", indent=""})
     append_property(s, "filename", {prefix_sep="", nl="", indent=""})
     if mp.get_property_osd("filename") ~= mp.get_property_osd("media-title") then
-        append_property(s, "media-title", {prefix="Title:"})
+        append_property(s, "media-title", {prefix="标题:"})
     end
 
     if print_tags then
-        append_property(s, "duration", {prefix="Duration:"})
+        append_property(s, "duration", {prefix="时长:"})
         local tags = mp.get_property_native("display-tags")
         local tags_displayed = 0
         for _, tag in ipairs(tags) do
@@ -973,7 +975,7 @@ local function add_file(s, print_cache, print_tags)
     local ed_cond = (edition and editions > 1)
     if ed_cond then
         append_property(s, "edition-list/" .. tostring(edition) .. "/title",
-                       {prefix="Edition:"})
+                       {prefix="版本:"})
         append_property(s, "edition-list/count",
                         {prefix="(" .. tostring(edition + 1) .. "/", suffix=")", nl="",
                          indent=" ", prefix_sep=" ", no_prefix_markup=true})
@@ -981,15 +983,15 @@ local function add_file(s, print_cache, print_tags)
 
     local ch_index = mp.get_property_number("chapter")
     if ch_index and ch_index >= 0 then
-        append_property(s, "chapter-list/" .. tostring(ch_index) .. "/title", {prefix="Chapter:",
+        append_property(s, "chapter-list/" .. tostring(ch_index) .. "/title", {prefix="章节:",
                         nl=ed_cond and "" or o.nl})
         append_property(s, "chapter-list/count",
                         {prefix="(" .. tostring(ch_index + 1) .. " /", suffix=")", nl="",
                          indent=" ", prefix_sep=" ", no_prefix_markup=true})
     end
 
-    local fs = append_property(s, "file-size", {prefix="Size:"})
-    append_property(s, "file-format", {prefix="Format/Protocol:",
+    local fs = append_property(s, "file-size", {prefix="大小:"})
+    append_property(s, "file-format", {prefix="格式/协议:",
                                        nl=fs and "" or o.nl,
                                        indent=fs and o.prefix_sep .. o.prefix_sep})
 
@@ -1005,8 +1007,8 @@ local function add_file(s, print_cache, print_tags)
     end
     local demuxer_secs = mp.get_property_number("demuxer-cache-duration", 0)
     if demuxer_cache + demuxer_secs > 0 then
-        append(s, utils.format_bytes_humanized(demuxer_cache), {prefix="Total Cache:"})
-        append(s, format("%.1f", demuxer_secs), {prefix="(", suffix=" sec)", nl="",
+        append(s, utils.format_bytes_humanized(demuxer_cache), {prefix="总缓存:"})
+        append(s, format("%.1f", demuxer_secs), {prefix="(", suffix=" 秒)", nl="",
                no_prefix_markup=true, prefix_sep="", indent=o.prefix_sep})
     end
 end
@@ -1091,7 +1093,7 @@ local function append_hdr(s, hdr, video_out)
     end
 
     -- If we are printing video out parameters it is just display, not mastering
-    local display_prefix = video_out and "Display:" or "Mastering display:"
+    local display_prefix = video_out and "显示器:" or "母版显示器:"
 
     local indent = ""
     local has_dml = has(hdr["min-luma"], 0.203) or has(hdr["max-luma"], 203)
@@ -1127,16 +1129,16 @@ local function append_hdr(s, hdr, video_out)
                          hdr["scene-max-g"] or 0, hdr["scene-max-b"] or 0),
                {prefix="MaxRGB:", suffix=" cd/m²", nl="", indent=""})
         append(s, format("%.1f", hdr["scene-avg"] or 0),
-               {prefix="Avg:", suffix=" cd/m²", nl="", indent=indent})
+               {prefix="平均:", suffix=" cd/m²", nl="", indent=indent})
     end
 
     if hdr["max-pq-y"] and hdr["avg-pq-y"] then
         append(s, "", {prefix="PQ(Y):"})
         append(s, format("%.2f cd/m² (%.2f%% PQ)", pq_eotf(hdr["max-pq-y"]),
-                         hdr["max-pq-y"] * 100), {prefix="Max:", nl="",
+                         hdr["max-pq-y"] * 100), {prefix="峰值:", nl="",
                          indent=""})
         append(s, format("%.2f cd/m² (%.2f%% PQ)", pq_eotf(hdr["avg-pq-y"]),
-                         hdr["avg-pq-y"] * 100), {prefix="Avg:", nl="",
+                         hdr["avg-pq-y"] * 100), {prefix="平均:", nl="",
                          indent=indent})
     end
 end
@@ -1147,26 +1149,26 @@ local function append_img_params(s, r, ro)
         return
     end
 
-    append_resolution(s, r, "Resolution:", "w", "h", true)
+    append_resolution(s, r, "分辨率:", "w", "h", true)
     if ro and (r["w"] ~= ro["dw"] or r["h"] ~= ro["dh"]) then
         if ro["crop-w"] and (crop_noop(r["w"], r["h"], ro) or crop_equal(r, ro)) then
             ro["crop-w"] = nil
         end
-        append_resolution(s, ro, "Output Resolution:", "dw", "dh")
+        append_resolution(s, ro, "输出分辨率:", "dw", "dh")
     end
 
     local indent = o.prefix_sep .. o.prefix_sep
     r = ro or r
 
     local pixel_format = r["hw-pixelformat"] or r["pixelformat"]
-    append(s, pixel_format, {prefix="Format:"})
-    append(s, r["colorlevels"], {prefix="Levels:", nl="", indent=indent})
+    append(s, pixel_format, {prefix="格式:"})
+    append(s, r["colorlevels"], {prefix="色彩范围:", nl="", indent=indent})
     if r["chroma-location"] and r["chroma-location"] ~= "unknown" then
-        append(s, r["chroma-location"], {prefix="Chroma Loc:", nl="", indent=indent})
+        append(s, r["chroma-location"], {prefix="色度位置:", nl="", indent=indent})
     end
 
     -- Group these together to save vertical space
-    append(s, r["colormatrix"], {prefix="Colormatrix:"})
+    append(s, r["colormatrix"], {prefix="色彩矩阵:"})
     if r["prim-red-x"] or r["prim-red-y"] or
        r["prim-green-x"] or r["prim-green-y"] or
        r["prim-blue-x"] or r["prim-blue-y"] or
@@ -1176,13 +1178,13 @@ local function append_img_params(s, r, ro)
                                 r["prim-green-x"] or 0, r["prim-green-y"] or 0,
                                 r["prim-blue-x"] or 0, r["prim-blue-y"] or 0,
                                 r["prim-white-x"] or 0, r["prim-white-y"] or 0),
-            {prefix="Primaries:", nl="", indent=indent})
-        append(s, r["primaries"], {prefix="in", nl="", indent=" ", prefix_sep=" ",
+            {prefix="原色:", nl="", indent=indent})
+        append(s, r["primaries"], {prefix="于", nl="", indent=" ", prefix_sep=" ",
                                    no_prefix_markup=true})
     else
-        append(s, r["primaries"], {prefix="Primaries:", nl="", indent=indent})
+        append(s, r["primaries"], {prefix="原色:", nl="", indent=indent})
     end
-    append(s, r["gamma"], {prefix="Transfer:", nl="", indent=indent})
+    append(s, r["gamma"], {prefix="传输特性:", nl="", indent=indent})
 end
 
 
@@ -1191,9 +1193,9 @@ local function append_fps(s, prop, eprop)
     local efps = mp.get_property_osd(eprop)
     local single = eprop == "" or (fps ~= "" and efps ~= "" and fps == efps)
     local unit = prop == "display-fps" and " Hz" or " fps"
-    local suffix = single and "" or " (specified)"
-    local esuffix = single and "" or " (estimated)"
-    local prefix = prop == "display-fps" and "Refresh Rate:" or "Frame Rate:"
+    local suffix = single and "" or " (指定)"
+    local esuffix = single and "" or " (估算)"
+    local prefix = prop == "display-fps" and "刷新率:" or "帧率:"
     local nl = o.nl
     local indent = o.indent
 
@@ -1216,26 +1218,26 @@ local function add_video_out(s)
         return
     end
 
-    append(s, "", {prefix="Display:", nl=o.nl .. o.nl, indent=""})
+    append(s, "", {prefix="显示输出:", nl=o.nl .. o.nl, indent=""})
     append(s, vo, {prefix_sep="", nl="", indent=""})
 
     append_property(s, "display-names", {prefix_sep="", prefix="(", suffix=")",
                     no_prefix_markup=true, nl="", indent=" "}, nil, true)
     append(s, mp.get_property_native("current-gpu-context"),
-           {prefix="Context:", nl="", indent=o.prefix_sep .. o.prefix_sep})
-    local av = append_sync(s, "avsync", {prefix="A-V:"})
-    append_sync(s, "vo-presentation-delay", {prefix="Presentation:", nl=av and "" or o.nl,
+           {prefix="上下文:", nl="", indent=o.prefix_sep .. o.prefix_sep})
+    local av = append_sync(s, "avsync", {prefix="音画同步:"})
+    append_sync(s, "vo-presentation-delay", {prefix="呈现延迟:", nl=av and "" or o.nl,
                                              indent=av and o.prefix_sep .. o.prefix_sep})
     append_fps(s, "display-fps", "estimated-display-fps")
     if append_property(s, "decoder-frame-drop-count",
-                       {prefix="Dropped Frames:", suffix=" (decoder)"}) then
-        append_property(s, "frame-drop-count", {suffix=" (output)", nl="", indent=""})
+                       {prefix="丢帧:", suffix=" (解码器)"}) then
+        append_property(s, "frame-drop-count", {suffix=" (输出)", nl="", indent=""})
     end
     append_display_sync(s)
     append_perfdata(nil, s, false)
 
     if mp.get_property_native("deinterlace-active") then
-        append_property(s, "deinterlace", {prefix="Deinterlacing:"})
+        append_property(s, "deinterlace", {prefix="反交错:"})
     end
 
     local scale = nil
@@ -1257,7 +1259,7 @@ local function add_video_out(s)
     if not rt then
         r["w"] = r["crop-w"]
         r["h"] = r["crop-h"]
-        append_resolution(s, r, "Resolution:", "w", "h", true)
+        append_resolution(s, r, "分辨率:", "w", "h", true)
         return
     end
 
@@ -1278,7 +1280,7 @@ local function add_video(s)
     end
 
     local track = mp.get_property_native("current-tracks/video")
-    local track_type = (track and track.image) and "Image:" or "Video:"
+    local track_type = (track and track.image) and "图像:" or "视频:"
     append(s, "", {prefix=track_type, nl=o.nl .. o.nl, indent=""})
     if track and append(s, track["codec-desc"], {prefix_sep="", nl="", indent=""}) then
         append(s, track["codec-profile"], {prefix="[", nl="", indent=" ", prefix_sep="",
@@ -1287,13 +1289,13 @@ local function add_video(s)
             append(s, track["decoder"], {prefix="[", nl="", indent=" ", prefix_sep="",
                    no_prefix_markup=true, suffix="]"})
         end
-        append_property(s, "hwdec-current", {prefix="HW:", nl="",
+        append_property(s, "hwdec-current", {prefix="硬件解码:", nl="",
                         indent=o.prefix_sep .. o.prefix_sep,
                         no_prefix_markup=false, suffix=""}, {no=true, [""]=true}, true)
     end
     local has_prefix = false
     if o.show_frame_info then
-        if append_property(s, "estimated-frame-number", {prefix="Frame:"}) then
+        if append_property(s, "estimated-frame-number", {prefix="帧:"}) then
             append_property(s, "estimated-frame-count", {indent=" / ", nl="",
                                                         prefix_sep=""})
             has_prefix = true
@@ -1302,26 +1304,26 @@ local function add_video(s)
         if frame_info and frame_info["picture-type"] then
             local attrs = has_prefix and {prefix="(", suffix=")", indent=" ", nl="",
                                           prefix_sep="", no_prefix_markup=true}
-                                      or {prefix="Picture Type:"}
+                                      or {prefix="帧类型:"}
             append(s, frame_info["picture-type"], attrs)
             has_prefix = true
         end
         if frame_info and frame_info["interlaced"] then
             local attrs = has_prefix and {indent=" ", nl="", prefix_sep=""}
-                                      or {prefix="Picture Type:"}
-            append(s, "Interlaced", attrs)
+                                      or {prefix="帧类型:"}
+            append(s, "隔行扫描", attrs)
         end
 
         local timecodes = {
             ["gop-timecode"] = "GOP",
             ["smpte-timecode"] = "SMPTE",
-            ["estimated-smpte-timecode"] = "Estimated SMPTE",
+            ["estimated-smpte-timecode"] = "估算 SMPTE",
         }
         for prop, name in pairs(timecodes) do
             if frame_info and frame_info[prop] then
-                local attrs = has_prefix and {prefix=name .. " Timecode:",
+                local attrs = has_prefix and {prefix=name .. " 时间码:",
                                               indent=o.prefix_sep .. o.prefix_sep, nl=""}
-                                          or {prefix=name .. " Timecode:"}
+                                          or {prefix=name .. " 时间码:"}
                 append(s, frame_info[prop], attrs)
                 break
             end
@@ -1333,8 +1335,8 @@ local function add_video(s)
     end
     append_img_params(s, r, ro)
     append_hdr(s, ro)
-    append_property(s, "video-bitrate", {prefix="Bitrate:"})
-    append_filters(s, "vf", "Filters:")
+    append_property(s, "video-bitrate", {prefix="比特率:"})
+    append_filters(s, "vf", "滤镜:")
 end
 
 
@@ -1353,7 +1355,7 @@ local function add_audio(s)
         return (a == b or a == nil) and a or (a .. " ➜ " .. b)
     end
 
-    append(s, "", {prefix="Audio:", nl=o.nl .. o.nl, indent=""})
+    append(s, "", {prefix="音频:", nl=o.nl .. o.nl, indent=""})
     local track = mp.get_property_native("current-tracks/audio")
     if track then
         append(s, track["codec-desc"], {prefix_sep="", nl="", indent=""})
@@ -1364,22 +1366,22 @@ local function add_audio(s)
                    no_prefix_markup=true, suffix="]"})
         end
     end
-    append_property(s, "current-ao", {prefix="AO:", nl="",
+    append_property(s, "current-ao", {prefix="音频输出:", nl="",
                                       indent=o.prefix_sep .. o.prefix_sep})
-    local dev = append_property(s, "audio-device", {prefix="Device:"})
-    local ao_mute = mp.get_property_native("ao-mute") and " (Muted)" or ""
-    append_property(s, "ao-volume", {prefix="AO Volume:", suffix="%" .. ao_mute,
+    local dev = append_property(s, "audio-device", {prefix="设备:"})
+    local ao_mute = mp.get_property_native("ao-mute") and " (已静音)" or ""
+    append_property(s, "ao-volume", {prefix="输出音量:", suffix="%" .. ao_mute,
                                      nl=dev and "" or o.nl,
                                      indent=dev and o.prefix_sep .. o.prefix_sep})
     if math.abs(mp.get_property_native("audio-delay")) > 1e-6 then
-        append_property(s, "audio-delay", {prefix="A-V delay:"})
+        append_property(s, "audio-delay", {prefix="音频延迟:"})
     end
-    local cc = append(s, merge(r, ro, "channel-count"), {prefix="Channels:"})
-    append(s, merge(r, ro, "format"), {prefix="Format:", nl=cc and "" or o.nl,
+    local cc = append(s, merge(r, ro, "channel-count"), {prefix="声道:"})
+    append(s, merge(r, ro, "format"), {prefix="格式:", nl=cc and "" or o.nl,
                             indent=cc and o.prefix_sep .. o.prefix_sep})
-    append(s, merge(r, ro, "samplerate"), {prefix="Sample Rate:", suffix=" Hz"})
-    append_property(s, "audio-bitrate", {prefix="Bitrate:"})
-    append_filters(s, "af", "Filters:")
+    append(s, merge(r, ro, "samplerate"), {prefix="采样率:", suffix=" Hz"})
+    append_property(s, "audio-bitrate", {prefix="比特率:"})
+    append_filters(s, "af", "滤镜:")
 end
 
 
@@ -1513,29 +1515,42 @@ local function add_track(c, t, i)
         return
     end
 
-    local type = t.image and "Image" or t["type"]:sub(1, 1):upper() .. t["type"]:sub(2)
+    local track_types = { video = "视频", audio = "音频", sub = "字幕" }
+    local type = t.image and "图像" or track_types[t["type"]] or (t["type"]:sub(1, 1):upper() .. t["type"]:sub(2))
     append(c, "", {prefix=type .. ":", nl=o.nl .. o.nl, indent=""})
     append(c, t["title"], {prefix_sep="", nl="", indent=""})
     append(c, t["id"], {prefix="ID:"})
-    append(c, t["src-id"], {prefix="Demuxer ID:", nl="", indent=o.prefix_sep .. o.prefix_sep})
-    append(c, t["program-id"], {prefix="Program ID:", nl="", indent=o.prefix_sep .. o.prefix_sep})
-    append(c, t["ff-index"], {prefix="FFmpeg Index:", nl="", indent=o.prefix_sep .. o.prefix_sep})
-    append(c, t["external-filename"], {prefix="File:"})
-    append(c, "", {prefix="Flags:"})
+    append(c, t["src-id"], {prefix="解复用器 ID:", nl="", indent=o.prefix_sep .. o.prefix_sep})
+    append(c, t["program-id"], {prefix="节目 ID:", nl="", indent=o.prefix_sep .. o.prefix_sep})
+    append(c, t["ff-index"], {prefix="FFmpeg 索引:", nl="", indent=o.prefix_sep .. o.prefix_sep})
+    append(c, t["external-filename"], {prefix="文件:"})
+    append(c, "", {prefix="标志:"})
     local flags = {"default", "forced", "dependent", "visual-impaired",
                    "hearing-impaired", "original", "commentary", "image",
                    "albumart", "external"}
+    local flag_names = {
+        ["default"] = "默认",
+        ["forced"] = "强制",
+        ["dependent"] = "依赖",
+        ["visual-impaired"] = "视障辅助",
+        ["hearing-impaired"] = "听障辅助",
+        ["original"] = "原版",
+        ["commentary"] = "评论",
+        ["image"] = "图像",
+        ["albumart"] = "专辑封面",
+        ["external"] = "外挂",
+    }
     local any = false
     for _, flag in ipairs(flags) do
         if t[flag] then
-            append(c, flag, {prefix=any and ", " or "", nl="", indent="", prefix_sep=""})
+            append(c, flag_names[flag] or flag, {prefix=any and ", " or "", nl="", indent="", prefix_sep=""})
             any = true
         end
     end
     if not any then
         table.remove(c)
     end
-    if append(c, t["codec-desc"], {prefix="Codec:"}) then
+    if append(c, t["codec-desc"], {prefix="编解码器:"}) then
         append(c, t["codec-profile"], {prefix="[", nl="", indent=" ", prefix_sep="",
                no_prefix_markup=true, suffix="]"})
         if t["codec"] ~= t["decoder"] then
@@ -1543,50 +1558,50 @@ local function add_track(c, t, i)
                    no_prefix_markup=true, suffix="]"})
         end
     end
-    append(c, t["lang"], {prefix="Language:"})
-    append(c, t["demux-channel-count"], {prefix="Channels:"})
-    append(c, t["demux-channels"], {prefix="Channel Layout:"})
-    append(c, t["demux-samplerate"], {prefix="Sample Rate:", suffix=" Hz"})
+    append(c, t["lang"], {prefix="语言:"})
+    append(c, t["demux-channel-count"], {prefix="声道:"})
+    append(c, t["demux-channels"], {prefix="声道布局:"})
+    append(c, t["demux-samplerate"], {prefix="采样率:", suffix=" Hz"})
     local function B(b) return b and string.format("%.2f", b / 1024) end
-    local bitrate = append(c, B(t["demux-bitrate"]), {prefix="Bitrate:", suffix=" kbps"})
-    append(c, B(t["hls-bitrate"]), {prefix="HLS Bitrate:", suffix=" kbps",
+    local bitrate = append(c, B(t["demux-bitrate"]), {prefix="比特率:", suffix=" kbps"})
+    append(c, B(t["hls-bitrate"]), {prefix="HLS 比特率:", suffix=" kbps",
                                     nl=bitrate and "" or o.nl,
                                     indent=bitrate and o.prefix_sep .. o.prefix_sep})
     append_resolution(c, {w=t["demux-w"], h=t["demux-h"], ["crop-x"]=t["demux-crop-x"],
                           ["crop-y"]=t["demux-crop-y"], ["crop-w"]=t["demux-crop-w"],
-                          ["crop-h"]=t["demux-crop-h"]}, "Resolution:")
+                          ["crop-h"]=t["demux-crop-h"]}, "分辨率:")
     if not t["image"] and t["demux-fps"] then
         append_fps(c, "track-list/" .. i .. "/demux-fps", "")
     end
-    append(c, t["format-name"], {prefix="Format:"})
-    append(c, t["demux-rotation"], {prefix="Rotation:"})
+    append(c, t["format-name"], {prefix="格式:"})
+    append(c, t["demux-rotation"], {prefix="旋转:"})
     if t["demux-par"] then
         local num, den = float2rational(t["demux-par"])
-        append(c, string.format("%d:%d", num, den), {prefix="Pixel Aspect Ratio:"})
+        append(c, string.format("%d:%d", num, den), {prefix="像素宽高比:"})
     end
     local track_rg = t["replaygain-track-peak"] ~= nil or t["replaygain-track-gain"] ~= nil
     local album_rg = t["replaygain-album-peak"] ~= nil or t["replaygain-album-gain"] ~= nil
     if track_rg or album_rg then
-        append(c, "", {prefix="Replay Gain:"})
+        append(c, "", {prefix="回放增益:"})
     end
     if track_rg then
-        append(c, "", {prefix="Track:", indent=o.indent .. o.prefix_sep, prefix_sep=""})
-        append(c, t["replaygain-track-gain"], {prefix="Gain:", suffix=" dB",
+        append(c, "", {prefix="音轨:", indent=o.indent .. o.prefix_sep, prefix_sep=""})
+        append(c, t["replaygain-track-gain"], {prefix="增益:", suffix=" dB",
                                                nl="", indent=o.prefix_sep})
-        append(c, t["replaygain-track-peak"], {prefix="Peak:", suffix=" dB",
+        append(c, t["replaygain-track-peak"], {prefix="峰值:", suffix=" dB",
                                                nl="", indent=o.prefix_sep})
     end
     if album_rg then
-        append(c, "", {prefix="Album:", indent=o.indent .. o.prefix_sep, prefix_sep=""})
-        append(c, t["replaygain-album-gain"], {prefix="Gain:", suffix=" dB",
+        append(c, "", {prefix="专辑:", indent=o.indent .. o.prefix_sep, prefix_sep=""})
+        append(c, t["replaygain-album-gain"], {prefix="增益:", suffix=" dB",
                                                nl="", indent=o.prefix_sep})
-        append(c, t["replaygain-album-peak"], {prefix="Peak:", suffix=" dB",
+        append(c, t["replaygain-album-peak"], {prefix="峰值:", suffix=" dB",
                                                nl="", indent=o.prefix_sep})
     end
     if t["dolby-vision-profile"] or t["dolby-vision-level"] then
-        append(c, "", {prefix="Dolby Vision:"})
-        append(c, t["dolby-vision-profile"], {prefix="Profile:", nl="", indent=""})
-        append(c, t["dolby-vision-level"], {prefix="Level:", nl="",
+        append(c, "", {prefix="杜比视界:"})
+        append(c, t["dolby-vision-profile"], {prefix="配置:", nl="", indent=""})
+        append(c, t["dolby-vision-level"], {prefix="级别:", nl="",
                                             indent=t["dolby-vision-profile"] and
                                             o.prefix_sep .. o.prefix_sep or ""})
     end
@@ -1630,18 +1645,18 @@ local function cache_stats()
     local stats = {}
 
     add_header(stats)
-    append(stats, "", {prefix="Cache Info:", nl="", indent=""})
+    append(stats, "", {prefix="缓存信息:", nl="", indent=""})
 
     local info = mp.get_property_native("demuxer-cache-state")
     if info == nil then
-        append(stats, "Unavailable.", {})
+        append(stats, "不可用。", {})
         return finalize_page({}, stats, false)
     end
 
     local a = info["reader-pts"]
     local b = info["cache-end"]
 
-    append(stats, opt_time(a) .. " - " .. opt_time(b), {prefix = "Packet Queue:"})
+    append(stats, opt_time(a) .. " - " .. opt_time(b), {prefix = "数据包队列:"})
 
     local r = nil
     if a ~= nil and b ~= nil then
@@ -1655,22 +1670,22 @@ local function cache_stats()
                                  nil, 0.8, 1)
         r_graph = o.prefix_sep .. r_graph
     end
-    append(stats, opt_time(r), {prefix = "Readahead:", suffix = r_graph})
+    append(stats, opt_time(r), {prefix = "预读:", suffix = r_graph})
 
     -- These states are not necessarily exclusive. They're about potentially
     -- separate mechanisms, whose states may be decoupled.
-    local state = "reading"
+    local state = "读取中"
     local seek_ts = info["debug-seeking"]
     if seek_ts ~= nil then
-        state = "seeking (to " .. mp.format_time(seek_ts) .. ")"
+        state = "定位中 (至 " .. mp.format_time(seek_ts) .. ")"
     elseif info["eof"] == true then
-        state = "eof"
+        state = "已到达末尾"
     elseif info["underrun"] then
-        state = "underrun"
+        state = "缓冲不足"
     elseif info["idle"]  == true then
-        state = "inactive"
+        state = "未激活"
     end
-    append(stats, state, {prefix = "State:"})
+    append(stats, state, {prefix = "状态:"})
 
     local speed = info["raw-input-rate"] or 0
     local speed_graph = nil
@@ -1680,37 +1695,37 @@ local function cache_stats()
                                      nil, 0.8, 1)
         speed_graph = o.prefix_sep .. speed_graph
     end
-    append(stats, utils.format_bytes_humanized(speed) .. "/s", {prefix="Speed:",
+    append(stats, utils.format_bytes_humanized(speed) .. "/s", {prefix="速度:",
         suffix=speed_graph})
 
     append(stats, utils.format_bytes_humanized(info["total-bytes"]),
-           {prefix = "Total RAM:"})
+           {prefix = "总内存缓存:"})
     append(stats, utils.format_bytes_humanized(info["fw-bytes"]),
-           {prefix = "Forward RAM:"})
+           {prefix = "前向内存缓存:"})
 
     local fc = info["file-cache-bytes"]
     if fc ~= nil then
         fc = utils.format_bytes_humanized(fc)
     else
-        fc = "(disabled)"
+        fc = "(已禁用)"
     end
-    append(stats, fc, {prefix = "Disk Cache:"})
+    append(stats, fc, {prefix = "磁盘缓存:"})
 
-    append(stats, info["debug-low-level-seeks"], {prefix = "Media Seeks:"})
-    append(stats, info["debug-byte-level-seeks"], {prefix = "Stream Seeks:"})
+    append(stats, info["debug-low-level-seeks"], {prefix = "媒体定位次数:"})
+    append(stats, info["debug-byte-level-seeks"], {prefix = "流定位次数:"})
 
-    append(stats, "", {prefix="Ranges:", nl=o.nl .. o.nl, indent=""})
+    append(stats, "", {prefix="缓存范围:", nl=o.nl .. o.nl, indent=""})
 
-    append(stats, info["bof-cached"] and "yes" or "no",
-           {prefix = "Start Cached:"})
-    append(stats, info["eof-cached"] and "yes" or "no",
-           {prefix = "End Cached:"})
+    append(stats, info["bof-cached"] and "是" or "否",
+           {prefix = "起始已缓存:"})
+    append(stats, info["eof-cached"] and "是" or "否",
+           {prefix = "末尾已缓存:"})
 
     local ranges = info["seekable-ranges"] or {}
     for n, range in ipairs(ranges) do
         append(stats, mp.format_time(range["start"]) .. " - " ..
                       mp.format_time(range["end"]),
-               {prefix = format("Range %s:", n)})
+               {prefix = format("范围 %s:", n)})
     end
 
     return finalize_page({}, stats, false)
@@ -1720,8 +1735,8 @@ end
 local function sync_stats()
     local stats = {}
     add_header(stats)
-    append(stats, "", {prefix="Sync Info:", nl="", indent=""})
-    append_property(stats, "video-sync", {prefix="Video Sync:"})
+    append(stats, "", {prefix="同步信息:", nl="", indent=""})
+    append_property(stats, "video-sync", {prefix="视频同步模式:"})
     append_fps(stats, "display-fps", "estimated-display-fps")
     append_fps(stats, "container-fps", "estimated-vf-fps")
 
@@ -1735,24 +1750,24 @@ local function sync_stats()
                       sync_marks[i].color, size, size, size, size, text_style(), o.prefix_sep)
     end
     if append_property(stats, "decoder-frame-drop-count",
-                       {prefix="Dropped Frames:", suffix=" (decoder)",
+                       {prefix="丢帧:", suffix=" (解码器)",
                         indent=o.indent .. mark(1)}) then
-        append_property(stats, "frame-drop-count", {suffix=" (output)", nl="", indent=""})
+        append_property(stats, "frame-drop-count", {suffix=" (输出)", nl="", indent=""})
     end
     local display_sync = mp.get_property_bool("display-sync-active", false)
     if display_sync then
         append_property(stats, "vo-delayed-frame-count",
-                        {prefix="Delayed:", nl="", indent=o.prefix_sep .. o.prefix_sep .. mark(2)})
+                        {prefix="延迟帧:", nl="", indent=o.prefix_sep .. o.prefix_sep .. mark(2)})
         append_property(stats, "mistimed-frame-count",
-                        {prefix="Mistimed:", nl="", indent=o.prefix_sep .. o.prefix_sep .. mark(3)})
+                        {prefix="错时帧:", nl="", indent=o.prefix_sep .. o.prefix_sep .. mark(3)})
     end
 
-    local values = {{"avsync", "A-V:"}, {"vo-presentation-delay", "Presentation:"}}
+    local values = {{"avsync", "音画同步:"}, {"vo-presentation-delay", "呈现延迟:"}}
     if display_sync then
-        values[#values+1] = {"video-speed-correction", "Video Speed:"}
-        values[#values+1] = {"audio-speed-correction", "Audio Speed:"}
-        values[#values+1] = {"vsync-ratio", "VSync Ratio:"}
-        values[#values+1] = {"vsync-jitter", "VSync Jitter:"}
+        values[#values+1] = {"video-speed-correction", "视频速度:"}
+        values[#values+1] = {"audio-speed-correction", "音频速度:"}
+        values[#values+1] = {"vsync-ratio", "垂直同步比率:"}
+        values[#values+1] = {"vsync-jitter", "垂直同步抖动:"}
     end
     if not graphs then
         for _, value in ipairs(values) do
@@ -1821,13 +1836,13 @@ cache_recorder_timer:kill()
 -- Current page and <page key>:<page function> mapping
 curr_page = o.key_page_1
 pages = {
-    [o.key_page_1] = { idx = 1, f = default_stats, desc = "Default" },
-    [o.key_page_2] = { idx = 2, f = vo_stats, desc = "Extended Frame Timings", scroll = true },
-    [o.key_page_3] = { idx = 3, f = cache_stats, desc = "Cache Statistics" },
-    [o.key_page_4] = { idx = 4, f = keybinding_info, desc = "Active Key Bindings", scroll = true },
-    [o.key_page_5] = { idx = 5, f = track_info, desc = "Tracks Info", scroll = true },
-    [o.key_page_6] = { idx = 6, f = sync_stats, desc = "Sync Statistics", overlay = true },
-    [o.key_page_0] = { idx = 0, f = perf_stats, desc = "Internal Performance Info", scroll = true },
+    [o.key_page_1] = { idx = 1, f = default_stats, desc = "默认" },
+    [o.key_page_2] = { idx = 2, f = vo_stats, desc = "详细帧耗时", scroll = true },
+    [o.key_page_3] = { idx = 3, f = cache_stats, desc = "缓存统计" },
+    [o.key_page_4] = { idx = 4, f = keybinding_info, desc = "当前快捷键绑定", scroll = true },
+    [o.key_page_5] = { idx = 5, f = track_info, desc = "轨道信息", scroll = true },
+    [o.key_page_6] = { idx = 6, f = sync_stats, desc = "同步统计", overlay = true },
+    [o.key_page_0] = { idx = 0, f = perf_stats, desc = "内部性能信息", scroll = true },
 }
 
 
@@ -1934,7 +1949,7 @@ local remove_page_bindings
 
 local function filter_bindings()
     input.get({
-        prompt = "Filter bindings:",
+        prompt = "筛选快捷键:",
         opened = function ()
             -- This is necessary to close the console if the oneshot
             -- display_timer expires without typing anything.

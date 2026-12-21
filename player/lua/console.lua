@@ -1587,14 +1587,14 @@ end
 local function copy()
     if not selectable_items then
         mp.set_property("clipboard/text", line)
-        mp.msg.info("Input line copied")
+        mp.msg.info("已复制输入行")
     elseif matches[1] then
         mp.set_property("clipboard/text", selectable_items[matches[focused_match]])
 
         if terminal_output() then
-            mp.msg.info("Item copied")
+            mp.msg.info("已复制条目")
         else
-            mp.osd_message("Item copied")
+            mp.osd_message("已复制条目")
         end
     end
 end
@@ -1881,13 +1881,13 @@ end)
 mp.register_script_message("get-input", function (args)
     args = utils.parse_json(args)
     if type(args) ~= "table" then
-        return msg.error("Input request aborted - " ..
-                         "get-input must be passed a JSON formatted table.")
+        return msg.error("输入请求已中止 - " ..
+                         "必须向 get-input 传入 JSON 格式的表。")
     end
 
     if not args.client_name or not args.handler_id then
-        return msg.error("Input request aborted - " ..
-                         "get-input must be passed a 'client_name' and 'handler_id'")
+        return msg.error("输入请求已中止 - " ..
+                         "必须向 get-input 传入 'client_name' 和 'handler_id'")
     end
 
     if open then
@@ -1915,7 +1915,7 @@ mp.register_script_message("get-input", function (args)
         for k, v in pairs(args.console_opt_overrides) do
             if type(v) ~= type(script_opts[k]) then
                 args.console_opt_overrides[k] = nil
-                msg.warn(("mp.input (%s): ignoring console_opt_overrides.%s - must be of type %s"
+                msg.warn(("mp.input (%s)：忽略 console_opt_overrides.%s - 类型必须为 %s"
                          ):format(input_caller, k, type(script_opts[k])))
             end
         end
@@ -1928,7 +1928,7 @@ mp.register_script_message("get-input", function (args)
 
     if args.items then
         if type(args.items) ~= "table" then
-            msg.warn(("input.select (%s): 'items' must be a table, instead received a %s"
+            msg.warn(("input.select (%s)：'items' 必须是表，实际收到的是 %s"
                      ):format(input_caller, type(args.items)))
             -- set as empty to avoid errors
             args.items = {}
@@ -1994,8 +1994,8 @@ end)
 mp.register_script_message("log", function (message)
     message = utils.parse_json(message or "")
     if type(message) ~= "table" or not message.log_id then
-        return msg.error("Line not appended to log buffer - " ..
-                         "log must be passed a JSON formatted table which contains a 'log_id'.")
+        return msg.error("未能将行追加到日志缓冲区 - " ..
+                         "必须向 log 传入包含 'log_id' 的 JSON 格式的表。")
     end
 
     local log_buffer = log_buffers[message.log_id]
@@ -2031,16 +2031,16 @@ end)
 mp.register_script_message("set-log", function (log_id, log)
     log = utils.parse_json(log)
     if not log_id then
-        return msg.error("Log buffer not overwritten - " ..
-                         "set-log must be passed a 'log_id' as the first argument.")
+        return msg.error("日志缓冲区未被覆盖 - " ..
+                         "必须将 'log_id' 作为第一个参数传入 set-log。")
     end
 
     -- This error message provides extra details as mp.input passes the `log` table to
     -- console.lua unchanged, meaning that this guard may be triggered by Lua and Js clients.
     if type(log) ~= "table" then
-        return msg.error("Log buffer not overwritten - " ..
-                         "set-log must be passed a table as second argument, " ..
-                         ("instead received a %s."):format(type(log)))
+        return msg.error("日志缓冲区未被覆盖 - " ..
+                         "必须将表作为第二个参数传入 set-log，" ..
+                         ("实际收到的是 %s。"):format(type(log)))
     end
 
     log_buffers[log_id] = {}
@@ -2068,8 +2068,8 @@ end)
 mp.register_script_message("complete", function (message)
     message = utils.parse_json(message)
     if type(message) ~= "table" then
-        return msg.error("Completions not received - " ..
-                         "complete must be passed a JSON formatted table.")
+        return msg.error("未收到补全项 - " ..
+                         "必须向 complete 传入 JSON 格式的表。")
     end
 
     if message.client_name ~= input_caller or message.handler_id ~= input_caller_handler then
@@ -2081,8 +2081,8 @@ mp.register_script_message("complete", function (message)
     local completions = message.list
 
     if type(completions) ~= "table" then
-        msg.warn(("Completions invalid (%s) - " ..
-                  "completions must be a table, instead received a %s"
+        msg.warn(("补全项无效 (%s) - " ..
+                  "补全项必须是表，实际收到的是 %s"
                  ):format(input_caller, type(completions)))
         completions = {}
     else
@@ -2154,7 +2154,7 @@ mp.register_event("shutdown", function ()
             history_file:write(histories_to_save[history_id])
             history_file:close()
         else
-            mp.msg.error("Failed to write history: " .. error_message)
+            mp.msg.error("写入历史记录失败：" .. error_message)
         end
     end
 end)

@@ -88,12 +88,12 @@ mp.add_key_binding(nil, "select-playlist", function (t)
         end
 
         if #playlist == 0 then
-            show_warning("The playlist is empty.")
+            show_warning("播放列表为空。")
             return
         end
 
         input.select({
-            prompt = "Select a playlist entry:",
+            prompt = "选择播放列表项：",
             items = playlist,
             default_item = default_item,
             keep_open = keep_open,
@@ -108,12 +108,31 @@ mp.add_key_binding(nil, "select-playlist", function (t)
     open()
 end, { complex = true })
 
+local track_type_names = {
+    video = "视频",
+    audio = "音频",
+    sub = "字幕",
+}
+
 local function format_track_type(track)
     return (track.image
-                and "Image"
+                and "图像"
+                or track_type_names[track.type]
                 or track.type:sub(1, 1):upper() .. track.type:sub(2)) ..
-           ": "
+           "："
 end
+
+local track_flag_names = {
+    ["default"] = "默认",
+    ["forced"] = "强制",
+    ["dependent"] = "依赖",
+    ["visual-impaired"] = "视障辅助",
+    ["hearing-impaired"] = "听障辅助",
+    ["original"] = "原声",
+    ["commentary"] = "评论",
+    ["image"] = "图像",
+    ["external"] = "外挂",
+}
 
 local function format_flags(track)
     local flags = ""
@@ -123,7 +142,7 @@ local function format_flags(track)
         "original", "commentary", "image", "external"
     }) do
         if track[flag] then
-            flags = flags .. flag .. " "
+            flags = flags .. track_flag_names[flag] .. " "
         end
     end
 
@@ -169,12 +188,12 @@ mp.add_key_binding(nil, "select-track", function (t)
         end
 
         if #tracks == 0 then
-            show_warning("No available tracks.")
+            show_warning("没有可用的轨道。")
             return
         end
 
         input.select({
-            prompt = "Select a track:",
+            prompt = "选择轨道：",
             items = tracks,
             default_item = default_item,
             keep_open = keep_open,
@@ -232,26 +251,26 @@ end
 
 mp.add_key_binding(nil, "select-sid", function (t)
     if t.event == "up" or t.event == "repeat" then return end
-    select_track("sid", "sub", "Select a subtitle:", "No available subtitles.",
+    select_track("sid", "sub", "选择字幕：", "没有可用的字幕。",
                  t.arg == "keep-open")
 end, { complex = true })
 
 mp.add_key_binding(nil, "select-secondary-sid", function (t)
     if t.event == "up" or t.event == "repeat" then return end
-    select_track("secondary-sid", "sub", "Select a secondary subtitle:",
-                 "No available subtitles.", t.arg == "keep-open")
+    select_track("secondary-sid", "sub", "选择次字幕：",
+                 "没有可用的字幕。", t.arg == "keep-open")
 end, { complex = true })
 
 mp.add_key_binding(nil, "select-aid", function (t)
     if t.event == "up" or t.event == "repeat" then return end
-    select_track("aid", "audio", "Select an audio track:",
-                 "No available audio tracks.", t.arg == "keep-open")
+    select_track("aid", "audio", "选择音轨：",
+                 "没有可用的音轨。", t.arg == "keep-open")
 end, { complex = true })
 
 mp.add_key_binding(nil, "select-vid", function (t)
     if t.event == "up" or t.event == "repeat" then return end
-    select_track("vid", "video", "Select a video track:",
-                 "No available video tracks.", t.arg == "keep-open")
+    select_track("vid", "video", "选择视频轨：",
+                 "没有可用的视频轨。", t.arg == "keep-open")
 end, { complex = true })
 
 local function format_time(t, duration)
@@ -267,7 +286,7 @@ mp.add_key_binding(nil, "select-chapter", function (t)
         local current_chapter = mp.get_property_native("chapter")
 
         if current_chapter == nil then
-            show_warning("No available chapters.")
+            show_warning("没有可用的章节。")
             return
         end
 
@@ -278,7 +297,7 @@ mp.add_key_binding(nil, "select-chapter", function (t)
         end
 
         input.select({
-            prompt = "Select a chapter:",
+            prompt = "选择章节：",
             items = chapters,
             default_item = default_item or (current_chapter > -1 and current_chapter + 1),
             keep_open = keep_open,
@@ -294,7 +313,7 @@ mp.add_key_binding(nil, "select-chapter", function (t)
 end, { complex = true })
 
 local function format_edition(edition)
-    return edition.title or ("Edition " .. edition.id + 1)
+    return edition.title or ("版本 " .. edition.id + 1)
 end
 
 mp.add_key_binding(nil, "select-edition", function (t)
@@ -304,7 +323,7 @@ mp.add_key_binding(nil, "select-edition", function (t)
         local edition_list = mp.get_property_native("edition-list")
 
         if edition_list == nil or #edition_list < 2 then
-            show_warning("No available editions.")
+            show_warning("没有可用的版本。")
             return
         end
 
@@ -316,7 +335,7 @@ mp.add_key_binding(nil, "select-edition", function (t)
         end
 
         input.select({
-            prompt = "Select an edition:",
+            prompt = "选择版本：",
             items = editions,
             default_item = default_item or (current_edition > -1 and current_edition + 1),
             keep_open = keep_open,
@@ -336,7 +355,7 @@ local function select_subtitle_line(secondary, keep_open)
         local lines = mp.get_property_native(secondary .. "sub-lines")
 
         if not lines then
-            show_warning("Subtitle lines could not be retrieved.")
+            show_warning("无法获取字幕行。")
             return
         end
 
@@ -364,7 +383,7 @@ local function select_subtitle_line(secondary, keep_open)
         end
 
         input.select({
-            prompt = "Select a line to seek to:",
+            prompt = "选择要跳转的字幕行：",
             items = items,
             default_item = default_item,
             keep_open = keep_open,
@@ -410,7 +429,7 @@ mp.add_key_binding(nil, "select-audio-device", function (t)
         local selected_device = mp.get_property("audio-device")
 
         if #devices == 0 then
-            show_warning("No available audio devices.")
+            show_warning("没有可用的音频设备。")
             return
         end
 
@@ -423,7 +442,7 @@ mp.add_key_binding(nil, "select-audio-device", function (t)
         end
 
         input.select({
-            prompt = "Select an audio device:",
+            prompt = "选择音频设备：",
             items = items,
             default_item = default_item,
             keep_open = keep_open,
@@ -471,7 +490,7 @@ mp.add_key_binding(nil, "select-watch-history", function (t)
         if not history_file then
             show_warning(mp.get_property_native("save-watch-history")
                          and error_message
-                         or "Enable --save-watch-history to jump to recently played files.")
+                         or "请启用 --save-watch-history 以跳转到最近播放的文件。")
             return
         end
 
@@ -482,7 +501,7 @@ mp.add_key_binding(nil, "select-watch-history", function (t)
             if entry and entry.path then
                 all_entries[#all_entries + 1] = entry
             else
-                mp.msg.warn(history_file_path .. ": Parse error at line " .. line_num)
+                mp.msg.warn(history_file_path .. ": 第 " .. line_num .. " 行解析错误")
             end
             line_num = line_num + 1
         end
@@ -501,10 +520,10 @@ mp.add_key_binding(nil, "select-watch-history", function (t)
             end
         end
 
-        items[#items+1] = "Clear history"
+        items[#items+1] = "清除历史记录"
 
         input.select({
-            prompt = "Select a file:",
+            prompt = "选择文件：",
             items = items,
             keep_open = keep_open,
             submit = function (i)
@@ -514,15 +533,15 @@ mp.add_key_binding(nil, "select-watch-history", function (t)
                 end
 
                 input.select({
-                    prompt = "Are you sure you want to clear the history?",
-                    items = {"No", "Yes"},
+                    prompt = "确定要清除历史记录吗？",
+                    items = {"否", "是"},
                     submit = function (j)
                         if j == 2 then
                             error_message = select(2, os.remove(history_file_path))
                             if error_message then
                                 show_error(error_message)
                             else
-                                mp.osd_message("History cleared.")
+                                mp.osd_message("历史记录已清除。")
                             end
                         else
                             open_history()
@@ -542,7 +561,7 @@ mp.add_key_binding(nil, "select-watch-later", function (t)
     local watch_later_dir = mp.get_property("current-watch-later-dir")
 
     if not watch_later_dir then
-        show_warning("No watch later files found.")
+        show_warning("未找到稍后观看文件。")
         return
     end
 
@@ -553,7 +572,7 @@ mp.add_key_binding(nil, "select-watch-later", function (t)
     end
 
     if #watch_later_files == 0 then
-        show_warning("No watch later files found.")
+        show_warning("未找到稍后观看文件。")
         return
     end
 
@@ -571,8 +590,8 @@ mp.add_key_binding(nil, "select-watch-later", function (t)
 
     if #files == 0 then
         show_warning(mp.get_property_native("write-filename-in-watch-later-config")
-            and "No watch later files found."
-            or "Enable --write-filename-in-watch-later-config to select recent files.")
+            and "未找到稍后观看文件。"
+            or "请启用 --write-filename-in-watch-later-config 以选择最近播放的文件。")
         return
     end
 
@@ -586,7 +605,7 @@ mp.add_key_binding(nil, "select-watch-later", function (t)
     end
 
     input.select({
-        prompt = "Select a file:",
+        prompt = "选择文件：",
         items = items,
         keep_open = keep_open,
         submit = function (i)
@@ -627,7 +646,7 @@ mp.add_key_binding(nil, "select-binding", function (t)
     table.sort(items)
 
     input.select({
-        prompt = "Select a binding:",
+        prompt = "选择按键绑定：",
         items = items,
         keep_open = t.arg == "keep-open",
         submit = function (i)
@@ -684,7 +703,7 @@ mp.add_key_binding(nil, "show-properties", function (t)
     table.sort(properties)
 
     input.select({
-        prompt = "Inspect a property:",
+        prompt = "查看属性：",
         items = properties,
         keep_open = t.arg == "keep-open",
         submit = function (i)
@@ -715,7 +734,7 @@ end
 
 local function edit_config_file(filename)
     if not mp.get_property_bool("config") then
-        show_warning("Editing config files with --no-config is not supported.")
+        show_warning("使用 --no-config 时不支持编辑配置文件。")
         return
     end
 
@@ -776,28 +795,28 @@ mp.add_key_binding(nil, "menu", function ()
     end
 
     local menu = {
-        {"Subtitles", "script-binding select/select-sid", sub_track_count > 0},
-        {"Secondary subtitles", "script-binding select/select-secondary-sid", sub_track_count > 1},
-        {"Subtitle lines", "script-binding select/select-subtitle-line", text_sub_selected},
-        {"Audio tracks", "script-binding select/select-aid", audio_track_count > 1},
-        {"Video tracks", "script-binding select/select-vid", video_track_count > 1},
-        {"Playlist", "script-binding select/select-playlist",
+        {"字幕", "script-binding select/select-sid", sub_track_count > 0},
+        {"次字幕", "script-binding select/select-secondary-sid", sub_track_count > 1},
+        {"字幕行", "script-binding select/select-subtitle-line", text_sub_selected},
+        {"音轨", "script-binding select/select-aid", audio_track_count > 1},
+        {"视频轨", "script-binding select/select-vid", video_track_count > 1},
+        {"播放列表", "script-binding select/select-playlist",
          mp.get_property_native("playlist-count") > 1},
-        {"Chapters", "script-binding select/select-chapter", mp.get_property("chapter")},
-        {is_disc and "Titles" or "Editions", "script-binding select/select-edition",
+        {"章节", "script-binding select/select-chapter", mp.get_property("chapter")},
+        {is_disc and "标题" or "版本", "script-binding select/select-edition",
          mp.get_property_native("edition-list/count", 0) > 1},
-        {"Audio devices", "script-binding select/select-audio-device", audio_track_count > 0},
-        {"Key bindings", "script-binding select/select-binding", true},
-        {"History", "script-binding select/select-watch-history", true},
-        {"Watch later", "script-binding select/select-watch-later", true},
-        {"Playback statistics", "script-binding stats/display-page-1-toggle", true},
-        {"File information", "script-binding stats/display-page-5-toggle",
+        {"音频设备", "script-binding select/select-audio-device", audio_track_count > 0},
+        {"按键绑定", "script-binding select/select-binding", true},
+        {"历史记录", "script-binding select/select-watch-history", true},
+        {"稍后观看", "script-binding select/select-watch-later", true},
+        {"播放统计", "script-binding stats/display-page-1-toggle", true},
+        {"文件信息", "script-binding stats/display-page-5-toggle",
          mp.get_property("filename")},
-        {"Edit config file", "script-binding select/edit-config-file", true},
-        {"Edit key bindings", "script-binding select/edit-input-conf", true},
-        {"Help", "script-binding stats/display-page-4-toggle", true},
-        {"Online documentation", "script-binding select/open-docs", true},
-        {"Support", "script-binding select/open-chat", true},
+        {"编辑配置文件", "script-binding select/edit-config-file", true},
+        {"编辑按键绑定", "script-binding select/edit-input-conf", true},
+        {"帮助", "script-binding stats/display-page-4-toggle", true},
+        {"在线文档", "script-binding select/open-docs", true},
+        {"支持", "script-binding select/open-chat", true},
     }
 
     local labels = {}
@@ -873,7 +892,7 @@ function _G.get(name, default)
         local result, err = (none_getters[name] or mp.get_property_native)(name)
 
         if err == "property not found" and not is_known_property(name:match("^([^/]+)")) then
-            mp.msg.error("Property '" .. name .. "' was not found.")
+            mp.msg.error("未找到属性 '" .. name .. "'。")
             return default
         end
 
@@ -926,7 +945,7 @@ setmetatable(p, {
 
 local function compile_condition(chunk, chunkname)
     chunk = "return " .. chunk
-    chunkname = 'Menu entry "' .. chunkname .. '"'
+    chunkname = '菜单项 "' .. chunkname .. '"'
 
     local compiled_chunk, err
 
@@ -955,7 +974,7 @@ local function evaluate_condition(chunk, chunkname)
     status, result = pcall(chunk)
 
     if not status then
-        mp.msg.verbose(chunkname .. " error on evaluating: " .. result)
+        mp.msg.verbose(chunkname .. " 求值出错：" .. result)
         return false
     end
 
@@ -1035,7 +1054,7 @@ local function clamp_submenu(submenu, max, cmd)
         clamped[1] = {
             title = "…",
             cmd = cmd,
-            shortcut = first - 1 .. " more",
+            shortcut = "还有 " .. (first - 1) .. " 项",
         }
     end
 
@@ -1047,7 +1066,7 @@ local function clamp_submenu(submenu, max, cmd)
         clamped[#clamped + 1] = {
             title = "…",
             cmd = cmd,
-            shortcut = #submenu - last .. " more",
+            shortcut = "还有 " .. (#submenu - last) .. " 项",
         }
     end
 
@@ -1380,8 +1399,8 @@ local function parse_menu_conf(_, vo_configured)
         local item = parse_menu_item(line:gsub("^%s*", ""))
 
         if not item then
-            show_error("menu.conf is malformed: " .. line ..
-                       " contains tabs not used as separators")
+            show_error("menu.conf 格式错误：" .. line ..
+                       " 包含未用作分隔符的制表符")
             return
         end
 
@@ -1394,8 +1413,8 @@ local function parse_menu_conf(_, vo_configured)
             local last_menu = menus_by_depth[last_leading_whitespace]
 
             if not last_menu[#last_menu].submenu then
-                show_error("menu.conf is malformed: " .. line ..
-                           " has leading whitespace but no parent menu was defined")
+                show_error("menu.conf 格式错误：" .. line ..
+                           " 存在前导空白，但未定义父菜单")
                 return
             end
 

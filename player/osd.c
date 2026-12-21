@@ -486,7 +486,7 @@ static void add_seek_osd_messages(struct MPContext *mpctx)
     if (mpctx->add_osd_seek_info & OSD_SEEK_INFO_CHAPTER_TEXT) {
         char *chapter = chapter_display_name(mpctx, get_current_chapter(mpctx));
         set_osd_msg(mpctx, 1, mpctx->opts->osd_duration,
-                     "Chapter: %s", chapter);
+                     "章节: %s", chapter);
         talloc_free(chapter);
     }
     if (mpctx->add_osd_seek_info & OSD_SEEK_INFO_CURRENT_FILE) {

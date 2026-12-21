@@ -88,9 +88,9 @@ static bool write_screenshot(struct mp_cmd_ctx *cmd, struct mp_image *img,
     mp_core_lock(mpctx);
 
     if (ok) {
-        mp_cmd_msg(cmd, MSGL_INFO, "Screenshot: '%s'", filename);
+        mp_cmd_msg(cmd, MSGL_INFO, "截图已保存: '%s'", filename);
     } else {
-        mp_cmd_msg(cmd, MSGL_ERR, "Error writing screenshot!");
+        mp_cmd_msg(cmd, MSGL_ERR, "保存截图失败！");
     }
     return ok;
 }

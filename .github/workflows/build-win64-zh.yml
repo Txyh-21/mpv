@@ -1,0 +1,83 @@
+name: Build mpv Windows 64-bit (zh-CN)
+
+on:
+  workflow_dispatch:
+    inputs:
+      create_release:
+        description: "Publish build as a GitHub Release"
+        required: false
+        default: false
+        type: boolean
+  push:
+    branches:
+      - zh-cn
+    tags:
+      - "zh-*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-win64-zh:
+    name: Windows 64-bit (GPL Static, zh-CN)
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/ffmpeg-builds/ffmpeg-builds/win64-gpl:latest
+      env:
+        WINEPREFIX: /tmp/wine
+    steps:
+      - name: Checkout localized mpv source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Build static Windows 64-bit mpv
+        id: build
+        run: |
+          ./ci/build-mingw64-full.sh
+          cat artifact/build-details.md >> "$GITHUB_STEP_SUMMARY"
+        env:
+          CONTAINER_ID: ${{ job.container.id }}
+
+      - name: Print meson log on failure
+        if: ${{ failure() && steps.build.outcome == 'failure' }}
+        run: |
+          cat ./build/meson-logs/meson-log.txt
+
+      - name: Smoke test mpv.com via Wine
+        run: |
+          cd artifact && wine ./mpv.com -v --no-config
+
+      - name: Package Windows 64-bit zip
+        id: package
+        run: |
+          VERSION_FILE=$(find . -path "*/common/version.h" -type f | head -n 1)
+          VER=$(grep VERSION "$VERSION_FILE" | cut -d'"' -f2 | tr ' /' '--')
+          DATE=$(date -u +%Y%m%d)
+          ZIP_NAME="mpv-zh-CN-${VER}-${DATE}-win64.zip"
+          (cd artifact && zip -r "../${ZIP_NAME}" .)
+          echo "zip_name=${ZIP_NAME}" >> "$GITHUB_OUTPUT"
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload Windows 64-bit Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mpv-win64-zh-CN
+          path: ${{ steps.package.outputs.zip_name }}
+
+      - name: Publish GitHub Release
+        if: ${{ startsWith(github.ref, 'refs/tags/') || inputs.create_release }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('zh-cn-{0}', github.run_number) }}
+          name: "mpv 简体中文汉化版 (${{ steps.package.outputs.version }})"
+          body: |
+            基于官方 `mpv-player/mpv` 源码级简体中文汉化，使用官方静态构建环境编译（零外部 DLL 依赖）。
+            包含：
+            - Windows 原生右键菜单汉化（`etc/menu.conf`）
+            - 底部控制条 OSC 汉化（`player/lua/osc.lua`）
+            - 交互式选择器与动态菜单汉化（`player/lua/select.lua`）
+            - 统计信息面板汉化（`player/lua/stats.lua`）
+            - 内置控制台提示汉化（`player/lua/console.lua`）
+            - C 源码级 OSD 提示、章节提示、截图提示与默认窗口标题汉化
+          files: ${{ steps.package.outputs.zip_name }}

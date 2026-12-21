@@ -5181,74 +5181,74 @@ static const struct property_osd_display {
     const char *msg;
 } property_osd_display[] = {
     // general
-    {"loop-playlist", "Loop playlist"},
-    {"loop-file", "Loop current file"},
+    {"loop-playlist", "列表循环"},
+    {"loop-file", "单曲循环"},
     {"chapter",
      .seek_msg = OSD_SEEK_INFO_CHAPTER_TEXT,
      .seek_bar = OSD_SEEK_INFO_BAR},
-    {"hr-seek", "hr-seek"},
-    {"speed", "Speed"},
-    {"pitch", "Pitch"},
-    {"clock", "Clock"},
-    {"edition", "Edition"},
+    {"hr-seek", "精确跳转"},
+    {"speed", "播放速度"},
+    {"pitch", "音调"},
+    {"clock", "时钟"},
+    {"edition", "版本"},
     // audio
-    {"volume", "Volume",
-     .msg = "Volume: ${?volume:${volume}% ${?mute==yes:(Muted)}}${!volume:${volume}}",
+    {"volume", "音量",
+     .msg = "音量: ${?volume:${volume}% ${?mute==yes:(已静音)}}${!volume:${volume}}",
      .osd_progbar = OSD_VOLUME, .marker = 100},
-    {"volume-gain", "Volume gain",
-     .msg = "Volume gain: ${?volume-gain:${volume-gain} dB ${?mute==yes:(Muted)}}${!volume-gain:${volume-gain}}",
+    {"volume-gain", "音量增益",
+     .msg = "音量增益: ${?volume-gain:${volume-gain} dB ${?mute==yes:(已静音)}}${!volume-gain:${volume-gain}}",
      .osd_progbar = OSD_VOLUME, .marker = 0},
-    {"ao-volume", "AO Volume",
-     .msg = "AO Volume: ${?ao-volume:${ao-volume}% ${?ao-mute==yes:(Muted)}}${!ao-volume:${ao-volume}}",
+    {"ao-volume", "音频输出音量",
+     .msg = "音频输出音量: ${?ao-volume:${ao-volume}% ${?ao-mute==yes:(已静音)}}${!ao-volume:${ao-volume}}",
      .osd_progbar = OSD_VOLUME, .marker = 100},
-    {"mute", "Mute"},
-    {"ao-mute", "AO Mute"},
-    {"audio-delay", "A-V delay"},
-    {"audio", "Audio"},
+    {"mute", "静音"},
+    {"ao-mute", "音频输出静音"},
+    {"audio-delay", "音画延迟"},
+    {"audio", "音频"},
     // video
-    {"panscan", "Panscan", .osd_progbar = OSD_PANSCAN},
-    {"taskbar-progress", "Progress in taskbar"},
-    {"snap-window", "Snap to screen edges"},
-    {"ontop", "Stay on top"},
-    {"on-all-workspaces", "Visibility on all workspaces"},
-    {"border", "Border"},
-    {"framedrop", "Framedrop"},
-    {"deinterlace", "Deinterlace"},
-    {"gamma", "Gamma", .osd_progbar = OSD_BRIGHTNESS },
-    {"brightness", "Brightness", .osd_progbar = OSD_BRIGHTNESS},
-    {"contrast", "Contrast", .osd_progbar = OSD_CONTRAST},
-    {"saturation", "Saturation", .osd_progbar = OSD_SATURATION},
-    {"hue", "Hue", .osd_progbar = OSD_HUE},
-    {"angle", "Angle"},
+    {"panscan", "画面缩放填充", .osd_progbar = OSD_PANSCAN},
+    {"taskbar-progress", "任务栏进度"},
+    {"snap-window", "窗口吸附边缘"},
+    {"ontop", "窗口置顶"},
+    {"on-all-workspaces", "在所有工作区显示"},
+    {"border", "窗口边框"},
+    {"framedrop", "丢帧模式"},
+    {"deinterlace", "反交错"},
+    {"gamma", "伽马", .osd_progbar = OSD_BRIGHTNESS },
+    {"brightness", "亮度", .osd_progbar = OSD_BRIGHTNESS},
+    {"contrast", "对比度", .osd_progbar = OSD_CONTRAST},
+    {"saturation", "饱和度", .osd_progbar = OSD_SATURATION},
+    {"hue", "色调", .osd_progbar = OSD_HUE},
+    {"angle", "视角"},
     // subs
-    {"sub", "Subtitles"},
-    {"secondary-sid", "Secondary subtitles"},
-    {"sub-pos", "Sub position"},
-    {"secondary-sub-pos", "Secondary sub position"},
-    {"sub-delay", "Sub delay"},
-    {"secondary-sub-delay", "Secondary sub delay"},
-    {"sub-speed", "Sub speed"},
+    {"sub", "字幕"},
+    {"secondary-sid", "次字幕"},
+    {"sub-pos", "字幕位置"},
+    {"secondary-sub-pos", "次字幕位置"},
+    {"sub-delay", "字幕延迟"},
+    {"secondary-sub-delay", "次字幕延迟"},
+    {"sub-speed", "字幕速度"},
     {"sub-visibility",
-     .msg = "Subtitles ${!sub-visibility==yes:hidden}"
-      "${?sub-visibility==yes:visible${?sub==no: (but no subtitles selected)}}"},
+     .msg = "字幕${!sub-visibility==yes:已隐藏}"
+      "${?sub-visibility==yes:已显示${?sub==no: (但未选择字幕)}}"},
     {"secondary-sub-visibility",
-     .msg = "Secondary Subtitles ${!secondary-sub-visibility==yes:hidden}"
-      "${?secondary-sub-visibility==yes:visible${?secondary-sid==no: (but no secondary subtitles selected)}}"},
-    {"sub-forced-events-only", "Forced sub only"},
-    {"sub-scale", "Sub Scale"},
-    {"secondary-sub-scale", "Secondary sub scale"},
-    {"sub-ass-use-video-data", "Subtitle using video properties"},
-    {"sub-ass-video-aspect-override", "Subtitle aspect override"},
-    {"sub-ass-override", "ASS subtitle style override"},
-    {"secondary-sub-ass-override", "Secondary sub ASS subtitle style override"},
-    {"vf", "Video filters", .msg = "Video filters:\n${vf}"},
-    {"af", "Audio filters", .msg = "Audio filters:\n${af}"},
-    {"ab-loop-a", "A-B loop start"},
-    {"ab-loop-b", .msg = "A-B loop: ${ab-loop-a} - ${ab-loop-b}"
-                            "${?=ab-loop-count==0: (disabled)}"},
-    {"audio-device", "Audio device"},
-    {"hwdec", .msg = "Hardware decoding: ${hwdec-current}"},
-    {"video-aspect-override", "Aspect ratio override"},
+     .msg = "次字幕${!secondary-sub-visibility==yes:已隐藏}"
+      "${?secondary-sub-visibility==yes:已显示${?secondary-sid==no: (但未选择次字幕)}}"},
+    {"sub-forced-events-only", "仅强制字幕"},
+    {"sub-scale", "字幕缩放"},
+    {"secondary-sub-scale", "次字幕缩放"},
+    {"sub-ass-use-video-data", "字幕使用视频属性"},
+    {"sub-ass-video-aspect-override", "字幕宽高比覆盖"},
+    {"sub-ass-override", "ASS 字幕样式覆盖"},
+    {"secondary-sub-ass-override", "次字幕 ASS 样式覆盖"},
+    {"vf", "视频滤镜", .msg = "视频滤镜:\n${vf}"},
+    {"af", "音频滤镜", .msg = "音频滤镜:\n${af}"},
+    {"ab-loop-a", "A-B 循环起点"},
+    {"ab-loop-b", .msg = "A-B 循环: ${ab-loop-a} - ${ab-loop-b}"
+                            "${?=ab-loop-count==0: (已禁用)}"},
+    {"audio-device", "音频设备"},
+    {"hwdec", .msg = "硬件解码: ${hwdec-current}"},
+    {"video-aspect-override", "宽高比覆盖"},
     // By default, don't display the following properties on OSD
     {"pause", NULL},
     {"fullscreen", NULL},
@@ -5760,10 +5760,10 @@ static void show_property_status(struct mp_cmd_ctx *cmd, const char *name, int r
         if (r == M_PROPERTY_UNAVAILABLE)
             cmd->success = false;
     } else if (r == M_PROPERTY_UNKNOWN) {
-        set_osd_msg(mpctx, osdl, osd_duration, "Unknown property: '%s'", name);
+        set_osd_msg(mpctx, osdl, osd_duration, "未知属性: '%s'", name);
         cmd->success = false;
     } else if (r <= 0) {
-        set_osd_msg(mpctx, osdl, osd_duration, "Failed to set property '%s'",
+        set_osd_msg(mpctx, osdl, osd_duration, "设置属性失败: '%s'",
                     name);
         cmd->success = false;
     }
@@ -6191,13 +6191,13 @@ static void cmd_del(void *p)
     int r = mp_property_do(name, M_PROPERTY_DELETE, NULL, mpctx);
 
     if (r == M_PROPERTY_OK) {
-        set_osd_msg(mpctx, osdl, osd_duration, "Deleted property: '%s'", name);
+        set_osd_msg(mpctx, osdl, osd_duration, "已删除属性: '%s'", name);
         cmd->success = true;
     } else if (r == M_PROPERTY_UNKNOWN) {
-        set_osd_msg(mpctx, osdl, osd_duration, "Unknown property: '%s'", name);
+        set_osd_msg(mpctx, osdl, osd_duration, "未知属性: '%s'", name);
         cmd->success = false;
     } else if (r <= 0) {
-        set_osd_msg(mpctx, osdl, osd_duration, "Failed to set property '%s'",
+        set_osd_msg(mpctx, osdl, osd_duration, "设置属性失败: '%s'",
                     name);
         cmd->success = false;
     }
@@ -6215,7 +6215,7 @@ static void cmd_change_list(void *p)
 
     struct m_option prop = {0};
     if (mp_property_do(name, M_PROPERTY_GET_TYPE, &prop, mpctx) <= 0) {
-        set_osd_msg(mpctx, osdl, osd_duration, "Unknown option: '%s'", name);
+        set_osd_msg(mpctx, osdl, osd_duration, "未知选项: '%s'", name);
         cmd->success = false;
         return;
     }
@@ -6228,14 +6228,14 @@ static void cmd_change_list(void *p)
             found = true;
     }
     if (!found) {
-        set_osd_msg(mpctx, osdl, osd_duration, "Unknown action: '%s'", op);
+        set_osd_msg(mpctx, osdl, osd_duration, "未知操作: '%s'", op);
         cmd->success = false;
         return;
     }
 
     union m_option_value val = m_option_value_default;
     if (mp_property_do(name, M_PROPERTY_GET, &val, mpctx) <= 0) {
-        set_osd_msg(mpctx, osdl, osd_duration, "Could not read: '%s'", name);
+        set_osd_msg(mpctx, osdl, osd_duration, "无法读取: '%s'", name);
         cmd->success = false;
         return;
     }
@@ -6247,7 +6247,7 @@ static void cmd_change_list(void *p)
     m_option_free(&prop, &val);
     if (r < 0) {
         set_osd_msg(mpctx, osdl, osd_duration,
-                    "Failed setting option: '%s'", name);
+                    "设置选项失败: '%s'", name);
         cmd->success = false;
         return;
     }
@@ -7131,7 +7131,7 @@ static void cmd_ab_loop(void *p)
         now = MP_NOPTS_VALUE;
         mp_property_do("ab-loop-a", M_PROPERTY_SET, &now, mpctx);
         mp_property_do("ab-loop-b", M_PROPERTY_SET, &now, mpctx);
-        set_osd_msg(mpctx, osdl, osd_duration, "Clear A-B loop");
+        set_osd_msg(mpctx, osdl, osd_duration, "已清除 A-B 循环");
     }
 }
 

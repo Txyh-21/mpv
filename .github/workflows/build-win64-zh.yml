@@ -19,7 +19,7 @@ permissions:
 
 jobs:
   build-win64-zh:
-    name: Windows 64-bit (GPL Static, zh-CN)
+    name: Windows 64-bit (GPL Static, zh-CN + ModernZ)
     runs-on: ubuntu-latest
     container:
       image: ghcr.io/ffmpeg-builds/ffmpeg-builds/win64-gpl:latest
@@ -48,6 +48,45 @@ jobs:
         run: |
           cd artifact && wine ./mpv.com -v --no-config
 
+      - name: Bundle ModernZ (zh-CN) and thumbfast into portable_config
+        run: |
+          mkdir -p /tmp/mpv-extras
+          git clone --depth=1 https://github.com/Samillion/ModernZ.git /tmp/mpv-extras/ModernZ
+          git clone --depth=1 https://github.com/po5/thumbfast.git /tmp/mpv-extras/thumbfast
+
+          CFG_DIR="artifact/portable_config"
+          mkdir -p "${CFG_DIR}/scripts" "${CFG_DIR}/fonts" "${CFG_DIR}/script-opts"
+
+          # ModernZ OSC + Fluent icons + locale pack
+          cp /tmp/mpv-extras/ModernZ/modernz.lua "${CFG_DIR}/scripts/"
+          cp /tmp/mpv-extras/ModernZ/modernz-icons.ttf "${CFG_DIR}/fonts/"
+          cp /tmp/mpv-extras/ModernZ/extras/locale/modernz-locale.json "${CFG_DIR}/script-opts/"
+
+          # thumbfast for seekbar thumbnail previews
+          cp /tmp/mpv-extras/thumbfast/thumbfast.lua "${CFG_DIR}/scripts/"
+          cp /tmp/mpv-extras/thumbfast/thumbfast.conf "${CFG_DIR}/script-opts/"
+
+          # Default portable_config/mpv.conf
+          printf '%s\n' \
+            '# 禁用原生 OSC，启用 ModernZ 现代中文控制条' \
+            'osc=no' \
+            '# 如需隐藏 Windows 原生标题栏并改用 ModernZ 悬浮顶栏，可取消下一行注释：' \
+            '# title-bar=no' \
+            > "${CFG_DIR}/mpv.conf"
+
+          # Default portable_config/script-opts/modernz.conf (zh-CN)
+          printf '%s\n' \
+            '# ModernZ 简体中文配置' \
+            '# 完整可选项参考：https://github.com/Samillion/ModernZ/blob/main/modernz.conf' \
+            'language=zh' \
+            'icon_theme=fluent' \
+            'jump_buttons=yes' \
+            'track_nextprev_buttons=yes' \
+            'volume_control=yes' \
+            > "${CFG_DIR}/script-opts/modernz.conf"
+
+          rm -rf /tmp/mpv-extras
+
       - name: Package Windows 64-bit zip
         id: package
         run: |
@@ -55,7 +94,17 @@ jobs:
           VER=$(grep VERSION "$VERSION_FILE" | cut -d'"' -f2 | tr ' /' '--')
           DATE=$(date -u +%Y%m%d)
           ZIP_NAME="mpv-zh-CN-${VER}-${DATE}-win64.zip"
-          (cd artifact && zip -r "../${ZIP_NAME}" .)
+          python3 -c '
+          import os, sys, zipfile
+          src, dst = sys.argv[1], sys.argv[2]
+          with zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED) as zf:
+              for root, _, files in os.walk(src):
+                  for name in sorted(files):
+                      full = os.path.join(root, name)
+                      rel = os.path.relpath(full, src)
+                      zf.write(full, rel)
+          ' artifact "${ZIP_NAME}"
+          ls -lh "${ZIP_NAME}"
           echo "zip_name=${ZIP_NAME}" >> "$GITHUB_OUTPUT"
           echo "version=${VER}" >> "$GITHUB_OUTPUT"
 
@@ -72,10 +121,12 @@ jobs:
           tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('zh-cn-{0}', github.run_number) }}
           name: "mpv 简体中文汉化版 (${{ steps.package.outputs.version }})"
           body: |
-            基于官方 `mpv-player/mpv` 源码级简体中文汉化，使用官方静态构建环境编译（零外部 DLL 依赖）。
+            基于官方 `mpv-player/mpv` 源码级简体中文汉化，使用官方静态构建环境编译（零外部 DLL 依赖），并已预装 **ModernZ 简体中文现代控制条 + thumbfast 进度条缩略图预览**（位于 `portable_config/`，解压即用）。
+
             包含：
             - Windows 原生右键菜单汉化（`etc/menu.conf`）
-            - 底部控制条 OSC 汉化（`player/lua/osc.lua`）
+            - ModernZ 简体中文现代控制条（全宽进度条、快进/快退、音量滑块、Fluent 图标）+ `thumbfast` 缩略图预览
+            - 底部控制条原生 OSC 汉化（`player/lua/osc.lua`，删掉 `portable_config/mpv.conf` 里的 `osc=no` 即可切回原版）
             - 交互式选择器与动态菜单汉化（`player/lua/select.lua`）
             - 统计信息面板汉化（`player/lua/stats.lua`）
             - 内置控制台提示汉化（`player/lua/console.lua`）

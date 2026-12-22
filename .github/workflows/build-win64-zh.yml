@@ -2,12 +2,6 @@ name: Build mpv Windows 64-bit (zh-CN)
 
 on:
   workflow_dispatch:
-    inputs:
-      create_release:
-        description: "Publish build as a GitHub Release"
-        required: false
-        default: false
-        type: boolean
   push:
     branches:
       - zh-cn
@@ -115,11 +109,11 @@ jobs:
           path: ${{ steps.package.outputs.zip_name }}
 
       - name: Publish GitHub Release
-        if: ${{ startsWith(github.ref, 'refs/tags/') || inputs.create_release }}
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('zh-cn-{0}', github.run_number) }}
           name: "mpv 简体中文汉化版 (${{ steps.package.outputs.version }})"
+          make_latest: true
           body: |
             基于官方 `mpv-player/mpv` 源码级简体中文汉化，使用官方静态构建环境编译（零外部 DLL 依赖），并已预装 **ModernZ 简体中文现代控制条 + thumbfast 进度条缩略图预览**（位于 `portable_config/`，解压即用）。
 

@@ -1078,7 +1078,7 @@ static const struct MPOpts mp_default_opts = {
     .playlist_pos = -1,
     .play_frames = -1,
     .rebase_start_time = true,
-    .keep_open = 1,
+    .keep_open = 2,
     .keep_open_pause = true,
     .image_display_duration = 5.0,
     .stream_id = { { [STREAM_AUDIO] = -1,

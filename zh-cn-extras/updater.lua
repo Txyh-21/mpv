@@ -27,11 +27,18 @@ end
 local function get_mpv_dir()
     local exec_path = mp.command_native({"expand-path", "~~exe_dir/"})
     if exec_path and exec_path ~= "" then
-        return (exec_path:gsub("[/\\]+$", ""))
+        local dir = (exec_path:gsub("[/\\]+$", ""))
+        if dir:match("^[a-zA-Z]:$") then
+            return dir .. "\\"
+        end
+        return dir
     end
     local cfg = mp.command_native({"expand-path", "~~/"})
     if cfg and cfg ~= "" then
-        local dir = cfg:gsub("[/\\]+$", ""):gsub("[/\\]portable_config$", "")
+        local dir = (cfg:gsub("[/\\]+$", ""):gsub("[/\\]portable_config$", ""))
+        if dir:match("^[a-zA-Z]:$") then
+            return dir .. "\\"
+        end
         return dir
     end
     return "."
@@ -135,7 +142,62 @@ local function should_auto_check()
     return (os.time() - last) >= (interval * 3600)
 end
 
+local function file_exists(path)
+    local f = io.open(path, "r")
+    if f then
+        f:close()
+        return true
+    end
+    return false
+end
+
+local function handle_latest_tag(latest_tag)
+    if not latest_tag or latest_tag == "" then
+        return
+    end
+    write_file(get_cache_path(), tostring(os.time()))
+    local local_ver = get_local_version()
+    if not local_ver or local_ver ~= latest_tag then
+        mp.osd_message("发现新版本: " .. latest_tag .. "（可在右键「工具 → 检查更新...」中升级）", 5)
+    end
+end
+
 local function silent_auto_check()
+    local mpv_dir = get_mpv_dir()
+    local gui_exe = mpv_dir .. "\\mpv-updater-gui.exe"
+
+    -- Fast path: single native WinHTTP check via mpv-updater-gui.exe --check
+    -- (reads portable_config\script-opts\updater.conf directly so proxy toggles apply immediately)
+    if file_exists(gui_exe) then
+        mp.command_native_async({
+            name = "subprocess",
+            playback_only = false,
+            capture_stdout = true,
+            capture_stderr = true,
+            args = {
+                gui_exe,
+                "--check",
+                "--install-dir", mpv_dir,
+                "--repo", REPO,
+            },
+        }, function(success, res)
+            if not success or not res or not res.stdout or res.stdout == "" then
+                msg.verbose("Silent update check failed via helper")
+                return
+            end
+            local kind, payload = res.stdout:match("^([A-Z]+)\t([^\r\n]*)")
+            if kind == "OK" then
+                handle_latest_tag(trim(payload))
+            elseif kind == "RATELIMIT" then
+                msg.warn("Update check rate limited (HTTP " .. tostring(payload) .. ")")
+            else
+                msg.verbose("Silent update check failed: " .. tostring(payload or res.stdout))
+            end
+        end)
+        return
+    end
+
+    -- Fallback: reg query + curl.exe redirect check
     resolve_proxy(function(proxy_addr)
         local args = {
             "curl.exe",
@@ -171,29 +233,39 @@ local function silent_auto_check()
                 return
             end
             local latest_tag = redirect_url and redirect_url:match("/releases/tag/([^/?#]+)")
-            if not latest_tag or latest_tag == "" then
-                return
-            end
-            write_file(get_cache_path(), tostring(os.time()))
-            local local_ver = get_local_version()
-            if not local_ver or local_ver ~= latest_tag then
-                mp.osd_message("发现新版本: " .. latest_tag .. "（可在右键「工具 → 检查更新...」中升级）", 5)
-            end
+            handle_latest_tag(latest_tag)
         end)
     end)
 end
 
 local function open_updater_gui()
     local mpv_dir = get_mpv_dir()
+    local pid = mp.get_property_number("pid", 0)
+    local gui_exe = mpv_dir .. "\\mpv-updater-gui.exe"
+
+    -- Fast path: instant native Win32 GUI (no PowerShell/csc.exe/WPF overhead)
+    if file_exists(gui_exe) then
+        mp.command_native_async({
+            name = "subprocess",
+            playback_only = false,
+            detach = true,
+            args = {
+                gui_exe,
+                "--install-dir", mpv_dir,
+                "--repo", REPO,
+                "--mpv-pid", tostring(pid),
+            },
+        }, function() end)
+        return
+    end
+
+    -- Fallback: PowerShell GUI script
     local script_path = mpv_dir .. "\\mpv-updater.ps1"
-    local f = io.open(script_path, "r")
-    if not f then
+    if not file_exists(script_path) then
         mp.osd_message("未找到更新脚本 mpv-updater.ps1，请从 Releases 手动下载", 4)
         return
     end
-    f:close()
 
-    local pid = mp.get_property_number("pid", 0)
     mp.command_native_async({
         name = "subprocess",
         playback_only = false,

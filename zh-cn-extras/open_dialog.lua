@@ -1,12 +1,13 @@
 --[[
 Windows 原生高清「打开文件 / 打开文件夹」对话框脚本 (open_dialog.lua)
-- 通过右键「打开 → 文件... / 文件夹...」调用 Windows 原生高 DPI 对话框
-- 使用 PowerShell -EncodedCommand (UTF-16LE Base64) 传递脚本，彻底避免命令行引号、换行与中文编码问题
+- 优先调用同目录下的原生轻量 Win32 助手 mpv-open-dialog.exe（毫秒级弹出、Per-Monitor V2 高 DPI、零黑框）
+- 若 mpv-open-dialog.exe 不存在，则回退到无 Add-Type 编译开销的精简 PowerShell + WinForms 对话框
 - 打开文件支持多选，自动加入播放列表并播放；打开文件夹直接将该文件夹载入播放列表
 ]]
 
 local mp = require "mp"
 local msg = require "mp.msg"
+local utils = require "mp.utils"
 
 local function trim(s)
     return ((s or ""):gsub("^%s+", ""):gsub("%s+$", ""))
@@ -93,49 +94,34 @@ local function get_initial_dir()
         end
         local dir = full:gsub("/", "\\"):match("^(.*)\\[^\\]+$")
         if dir and dir ~= "" then
+            if dir:match("^[a-zA-Z]:$") then
+                dir = dir .. "\\"
+            end
             return dir
         end
     end
     return ""
 end
 
-local DPI_PREAMBLE = table.concat({
-    '$ErrorActionPreference = "Stop"',
-    '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
-    'try {',
-    '    Add-Type -TypeDefinition @"',
-    'using System;',
-    'using System.Runtime.InteropServices;',
-    'public static class MpvOpenDialogDpi {',
-    '    [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr dpiContext);',
-    '    [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();',
-    '    public static void Enable() {',
-    '        try { if (SetProcessDpiAwarenessContext(new IntPtr(-4))) return; } catch {}',
-    '        try { SetProcessDPIAware(); } catch {}',
-    '    }',
-    '}',
-    '"@ -ErrorAction SilentlyContinue',
-    '    [MpvOpenDialogDpi]::Enable()',
-    '} catch {}',
-    'Add-Type -AssemblyName System.Windows.Forms',
-    'Add-Type -AssemblyName System.Drawing',
-    '[System.Windows.Forms.Application]::EnableVisualStyles()',
-}, "\r\n")
+local function find_helper_exe()
+    local exe_dir = mp.command_native({"expand-path", "~~exe_dir/"})
+    if exe_dir and exe_dir ~= "" then
+        local candidate = utils.join_path(exe_dir, "mpv-open-dialog.exe")
+        local info = utils.file_info(candidate)
+        if info and info.is_file then
+            return candidate
+        end
+    end
+    return nil
+end
 
-local function run_ps_dialog(ps_script, on_lines)
-    local encoded = encode_ps_command(ps_script)
+local function run_dialog_subprocess(args, on_lines)
     mp.command_native_async({
         name = "subprocess",
         playback_only = false,
         capture_stdout = true,
         capture_stderr = true,
-        args = {
-            "powershell.exe",
-            "-NoProfile",
-            "-STA",
-            "-WindowStyle", "Hidden",
-            "-EncodedCommand", encoded,
-        },
+        args = args,
     }, function(success, res)
         if not success or not res then
             msg.warn("无法启动文件选择对话框")
@@ -163,10 +149,54 @@ local function run_ps_dialog(ps_script, on_lines)
     end)
 end
 
+-- 回退路径：不调用 Add-Type -TypeDefinition（避免触发 csc.exe 编译）且不加载 System.Drawing
+local PS_PREAMBLE = table.concat({
+    '$ErrorActionPreference = "Stop"',
+    '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
+    'Add-Type -AssemblyName System.Windows.Forms',
+    '[System.Windows.Forms.Application]::EnableVisualStyles()',
+}, "\r\n")
+
+local function run_ps_dialog(ps_script, on_lines)
+    local encoded = encode_ps_command(ps_script)
+    run_dialog_subprocess({
+        "powershell.exe",
+        "-NoProfile",
+        "-STA",
+        "-WindowStyle", "Hidden",
+        "-EncodedCommand", encoded,
+    }, on_lines)
+end
+
+local function open_native_dialog(helper, mode, init_dir, on_lines)
+    local args = { helper, mode }
+    if init_dir ~= "" then
+        args[#args + 1] = init_dir
+    end
+    run_dialog_subprocess(args, on_lines)
+end
+
+local function on_files_selected(files)
+    mp.commandv("loadfile", files[1], "replace")
+    for i = 2, #files do
+        mp.commandv("loadfile", files[i], "append")
+    end
+end
+
+local function on_folder_selected(lines)
+    mp.commandv("loadfile", lines[1], "replace")
+end
+
 local function open_files_dialog()
     local init_dir = get_initial_dir()
+    local helper = find_helper_exe()
+    if helper then
+        open_native_dialog(helper, "files", init_dir, on_files_selected)
+        return
+    end
+
     local ps_script = table.concat({
-        DPI_PREAMBLE,
+        PS_PREAMBLE,
         '$dlg = New-Object System.Windows.Forms.OpenFileDialog',
         '$dlg.Title = "选择要播放的视频或音频文件"',
         '$dlg.Multiselect = $true',
@@ -176,8 +206,7 @@ local function open_files_dialog()
         '$owner = New-Object System.Windows.Forms.Form',
         '$owner.TopMost = $true',
         '$owner.StartPosition = "Manual"',
-        '$owner.Location = New-Object System.Drawing.Point(-32000, -32000)',
-        '$owner.Size = New-Object System.Drawing.Size(1, 1)',
+        '$owner.Left = -32000; $owner.Top = -32000; $owner.Width = 1; $owner.Height = 1',
         'try {',
         '    if ($dlg.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) {',
         '        foreach ($f in $dlg.FileNames) { [Console]::WriteLine($f) }',
@@ -187,18 +216,19 @@ local function open_files_dialog()
         '}',
     }, "\r\n")
 
-    run_ps_dialog(ps_script, function(files)
-        mp.commandv("loadfile", files[1], "replace")
-        for i = 2, #files do
-            mp.commandv("loadfile", files[i], "append")
-        end
-    end)
+    run_ps_dialog(ps_script, on_files_selected)
 end
 
 local function open_folder_dialog()
     local init_dir = get_initial_dir()
+    local helper = find_helper_exe()
+    if helper then
+        open_native_dialog(helper, "folder", init_dir, on_folder_selected)
+        return
+    end
+
     local ps_script = table.concat({
-        DPI_PREAMBLE,
+        PS_PREAMBLE,
         '$dlg = New-Object System.Windows.Forms.OpenFileDialog',
         '$dlg.Title = "选择要播放的文件夹"',
         '$dlg.ValidateNames = $false',
@@ -210,8 +240,7 @@ local function open_folder_dialog()
         '$owner = New-Object System.Windows.Forms.Form',
         '$owner.TopMost = $true',
         '$owner.StartPosition = "Manual"',
-        '$owner.Location = New-Object System.Drawing.Point(-32000, -32000)',
-        '$owner.Size = New-Object System.Drawing.Size(1, 1)',
+        '$owner.Left = -32000; $owner.Top = -32000; $owner.Width = 1; $owner.Height = 1',
         'try {',
         '    if ($dlg.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) {',
         '        $folder = [System.IO.Path]::GetDirectoryName($dlg.FileName)',
@@ -222,9 +251,7 @@ local function open_folder_dialog()
         '}',
     }, "\r\n")
 
-    run_ps_dialog(ps_script, function(lines)
-        mp.commandv("loadfile", lines[1], "replace")
-    end)
+    run_ps_dialog(ps_script, on_folder_selected)
 end
 
 mp.register_script_message("open-dialog/files", open_files_dialog)

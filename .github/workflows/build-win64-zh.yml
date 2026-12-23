@@ -112,8 +112,8 @@ jobs:
             '# image-subs-hdr-peak=video' \
             '# 记住上次播放位置（内置保存 7 天，超过 7 天未播放则从头播放）' \
             '# save-position-on-quit=yes' \
-            '# 播放完后停留在最后一帧' \
-            '# keep-open=yes' \
+            '# 播放完后停留在最后一帧（即使有播放列表也不自动跳转下一集）' \
+            '# keep-open=always' \
             > "${CFG_DIR}/mpv.conf"
 
           # Default portable_config/script-opts/modernz.conf (zh-CN)
@@ -137,6 +137,16 @@ jobs:
           cp TOOLS/lua/autoload.lua "${CFG_DIR}/scripts/"
           cp zh-cn-extras/updater.conf "${CFG_DIR}/script-opts/"
           cp zh-cn-extras/autoload.conf "${CFG_DIR}/script-opts/"
+
+          # Native Win32 helpers (zero extra DLLs, instant startup)
+          "${FFBUILD_CROSS_PREFIX}gcc" -O2 -s -Wall -Wextra -mwindows -static-libgcc \
+            zh-cn-extras/mpv-open-dialog.c -o artifact/mpv-open-dialog.exe \
+            -lcomdlg32 -lole32 -lshell32 -luser32 -luuid
+          "${FFBUILD_CROSS_PREFIX}gcc" -O2 -s -Wall -Wextra -mwindows -static-libgcc \
+            -finput-charset=UTF-8 zh-cn-extras/mpv-updater-gui.c \
+            -o artifact/mpv-updater-gui.exe \
+            -lwinhttp -lcomctl32 -lgdi32 -luser32 -lshell32 -ladvapi32
+          ls -lh artifact/mpv-open-dialog.exe artifact/mpv-updater-gui.exe
 
           # Strip unnecessary docs/license files from end-user package
           rm -f artifact/*.md artifact/LICENSE* artifact/README* artifact/COPYING* artifact/Copyright

@@ -8,6 +8,11 @@ on:
         required: false
         default: ""
         type: string
+      rebuild_deps:
+        description: "强制重新编译底层依赖（FFmpeg 等，平时留空即可享受 2 分钟极速构建）"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -26,10 +31,40 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Restore compiled third-party dependencies cache
+        id: deps-cache
+        if: ${{ !inputs.rebuild_deps }}
+        uses: actions/cache@v4
+        with:
+          path: .deps-cache
+          key: win64-gpl-deps-${{ hashFiles('ci/build-mingw64-full.sh') }}-v1
+
       - name: Build static Windows 64-bit mpv
         id: build
         run: |
-          ./ci/build-mingw64-full.sh
+          CACHE_TAR=".deps-cache/ffbuild-extra.tar.gz"
+          if [[ "${{ steps.deps-cache.outputs.cache-hit }}" == "true" && -f "${CACHE_TAR}" ]]; then
+            echo "Cache hit! Restoring prebuilt third-party dependencies to ${FFBUILD_PREFIX}..."
+            tar -xzf "${CACHE_TAR}" -C /
+            python3 -c '
+          src = open("ci/build-mingw64-full.sh").read()
+          m1 = "group \"Building FFmpeg\""
+          m2 = "group \"Building mpv\""
+          assert m1 in src and m2 in src, "Expected markers not found in ci/build-mingw64-full.sh"
+          out = src[:src.index(m1)] + "\n# [cached] skipped third-party dependency builds\n\n" + src[src.index(m2):]
+          open("/tmp/build-mpv-only.sh", "w").write(out)
+          '
+            chmod +x /tmp/build-mpv-only.sh
+            /tmp/build-mpv-only.sh
+          else
+            echo "Cache miss (or rebuild_deps requested). Running full build and capturing dependencies..."
+            touch /tmp/.before_deps
+            ./ci/build-mingw64-full.sh
+            mkdir -p .deps-cache
+            find "${FFBUILD_PREFIX}" \( -type f -o -type l \) -newer /tmp/.before_deps > /tmp/deps-files.txt
+            tar -czf "${CACHE_TAR}" -T /tmp/deps-files.txt
+            ls -lh "${CACHE_TAR}"
+          fi
           cat artifact/build-details.md >> "$GITHUB_STEP_SUMMARY"
         env:
           CONTAINER_ID: ${{ job.container.id }}

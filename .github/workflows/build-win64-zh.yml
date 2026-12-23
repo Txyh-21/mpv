@@ -79,14 +79,26 @@ jobs:
             'volume_control=yes' \
             > "${CFG_DIR}/script-opts/modernz.conf"
 
+          # Auto-updater (Lua checker + Windows PowerShell updater + config)
+          cp zh-cn-extras/mpv-updater.ps1 artifact/
+          cp zh-cn-extras/updater.lua "${CFG_DIR}/scripts/"
+          cp zh-cn-extras/updater.conf "${CFG_DIR}/script-opts/"
+
           rm -rf /tmp/mpv-extras
 
-      - name: Package Windows 64-bit zip
+      - name: Package Windows 64-bit zip and SHA256SUMS
         id: package
         run: |
           VERSION_FILE=$(find . -path "*/common/version.h" -type f | head -n 1)
           VER=$(grep VERSION "$VERSION_FILE" | cut -d'"' -f2 | tr ' /' '--')
           DATE=$(date -u +%Y%m%d)
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            RELEASE_TAG="${GITHUB_REF_NAME}"
+          else
+            RELEASE_TAG="zh-cn-${GITHUB_RUN_NUMBER}"
+          fi
+          printf '%s\n' "${RELEASE_TAG}" > artifact/version.txt
+
           ZIP_NAME="mpv-zh-CN-${VER}-${DATE}-win64.zip"
           python3 -c '
           import os, sys, zipfile
@@ -98,31 +110,37 @@ jobs:
                       rel = os.path.relpath(full, src)
                       zf.write(full, rel)
           ' artifact "${ZIP_NAME}"
+          sha256sum "${ZIP_NAME}" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
           ls -lh "${ZIP_NAME}"
           echo "zip_name=${ZIP_NAME}" >> "$GITHUB_OUTPUT"
           echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "release_tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
 
       - name: Upload Windows 64-bit Artifact
         uses: actions/upload-artifact@v4
         with:
           name: mpv-win64-zh-CN
-          path: ${{ steps.package.outputs.zip_name }}
+          path: |
+            ${{ steps.package.outputs.zip_name }}
+            SHA256SUMS.txt
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('zh-cn-{0}', github.run_number) }}
+          tag_name: ${{ steps.package.outputs.release_tag }}
           name: "mpv 简体中文汉化版 (${{ steps.package.outputs.version }})"
           make_latest: true
           body: |
-            基于官方 `mpv-player/mpv` 源码级简体中文汉化，使用官方静态构建环境编译（零外部 DLL 依赖），并已预装 **ModernZ 简体中文现代控制条 + thumbfast 进度条缩略图预览**（位于 `portable_config/`，解压即用）。
+            基于官方 `mpv-player/mpv` 源码级简体中文汉化，使用官方静态构建环境编译（零外部 DLL 依赖），并已预装 **ModernZ 简体中文现代控制条 + thumbfast 进度条缩略图预览 + 内置自动更新（支持可选代理）**（位于 `portable_config/`，解压即用）。
 
             包含：
-            - Windows 原生右键菜单汉化（`etc/menu.conf`）
+            - Windows 原生右键菜单汉化（`etc/menu.conf`），支持右键「视图」实时切换 ModernZ 布局（默认/紧凑/迷你/仅进度条）与图标主题
+            - 内置自动更新（右键「工具 → 更新」可手动检查/立即更新、一键勾选启用或关闭代理，更新时自动校验 SHA-256 并保留个人配置）
             - ModernZ 简体中文现代控制条（全宽进度条、快进/快退、音量滑块、Fluent 图标）+ `thumbfast` 缩略图预览
             - 底部控制条原生 OSC 汉化（`player/lua/osc.lua`，删掉 `portable_config/mpv.conf` 里的 `osc=no` 即可切回原版）
-            - 交互式选择器与动态菜单汉化（`player/lua/select.lua`）
-            - 统计信息面板汉化（`player/lua/stats.lua`）
-            - 内置控制台提示汉化（`player/lua/console.lua`）
+            - 交互式选择器与动态菜单汉化（`player/lua/select.lua`）、统计信息面板汉化（`player/lua/stats.lua`）、内置控制台提示汉化（`player/lua/console.lua`）
             - C 源码级 OSD 提示、章节提示、截图提示与默认窗口标题汉化
-          files: ${{ steps.package.outputs.zip_name }}
+          files: |
+            ${{ steps.package.outputs.zip_name }}
+            SHA256SUMS.txt

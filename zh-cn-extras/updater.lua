@@ -26,7 +26,7 @@ local latest_info = nil
 local function get_mpv_dir()
     local exec_path = mp.command_native({"expand-path", "~~exe_dir/"})
     if exec_path and exec_path ~= "" then
-        return exec_path:gsub("[/\\]+$", "")
+        return (exec_path:gsub("[/\\]+$", ""))
     end
     local cfg = mp.command_native({"expand-path", "~~/"})
     if cfg and cfg ~= "" then
@@ -65,7 +65,7 @@ local function write_file(path, content)
 end
 
 local function trim(s)
-    return (s or ""):gsub("^%s+", ""):gsub("%s+$", "")
+    return ((s or ""):gsub("^%s+", ""):gsub("%s+$", ""))
 end
 
 local function get_local_version()

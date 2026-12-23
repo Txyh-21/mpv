@@ -119,7 +119,7 @@ function Show-UpdateGui {
     $form.Controls.Add($lblVer)
 
     $chkProxy = New-Object System.Windows.Forms.CheckBox
-    $chkProxy.Text = "启用更新代理（勾选后立即生效并保存，不会关闭此窗口）"
+    $chkProxy.Text = "启用更新代理"
     $chkProxy.Location = New-Object System.Drawing.Point(20, 48)
     $chkProxy.Size = New-Object System.Drawing.Size(385, 24)
     $chkProxy.Checked = ($cfg["use_proxy"] -eq "yes" -or $cfg["use_proxy"] -eq "true" -or $cfg["use_proxy"] -eq "1")

@@ -2,11 +2,6 @@ name: Build mpv Windows 64-bit (zh-CN)
 
 on:
   workflow_dispatch:
-  push:
-    branches:
-      - zh-cn
-    tags:
-      - "zh-*"
 
 permissions:
   contents: write

@@ -102,14 +102,85 @@ function Get-CurlProxyArgs([bool]$enableProxy, [string]$customProxy) {
     return @()
 }
 
+function Get-RemoteFileSize([string]$url, [string[]]$curlProxyArgs) {
+    try {
+        $out = & curl.exe -sSLI --max-time 10 @curlProxyArgs -H "User-Agent: mpv-zh-CN-updater" $url 2>$null
+        if ($LASTEXITCODE -eq 0 -and $out) {
+            $cl = ($out | Where-Object { $_ -match '^content-length:\s*(\d+)' } | Select-Object -Last 1)
+            if ($cl -and $cl -match '^content-length:\s*(\d+)') {
+                return [int64]$Matches[1]
+            }
+        }
+    } catch {}
+    return [int64]0
+}
+
 function Get-LatestRelease([bool]$enableProxy, [string]$customProxy) {
     $curlProxyArgs = Get-CurlProxyArgs $enableProxy $customProxy
-    $apiUrl = "https://api.github.com/repos/$Repo/releases/latest"
-    $jsonText = & curl.exe -fsSL --max-time 15 @curlProxyArgs -H "Accept: application/vnd.github+json" -H "User-Agent: mpv-zh-CN-updater" $apiUrl
-    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($jsonText)) {
-        throw "无法连接到 GitHub，请检查网络或切换「启用更新代理」后重试。"
+
+    # 1. 优先通过网页跳转 /releases/latest 读取 Location 中的 tag（完全不消耗 60 次/小时的 GitHub API 限额）
+    $webUrl = "https://github.com/$Repo/releases/latest"
+    $webOut = & curl.exe -sS --max-time 15 @curlProxyArgs -o NUL -w "%{http_code}`n%{redirect_url}" -H "User-Agent: mpv-zh-CN-updater" $webUrl 2>$null
+    if ($LASTEXITCODE -eq 0 -and $webOut) {
+        $lines = @($webOut -split "`r?`n")
+        $httpCode = if ($lines.Count -ge 1) { $lines[0].Trim() } else { "" }
+        $redirectUrl = if ($lines.Count -ge 2) { $lines[1].Trim() } else { "" }
+
+        if ($httpCode -eq "403" -or $httpCode -eq "429") {
+            throw "请求频率超限（HTTP $httpCode），请稍后重试或切换代理节点。"
+        }
+
+        if ($redirectUrl -match '/releases/tag/([^/?#]+)') {
+            $tag = [Uri]::UnescapeDataString($Matches[1])
+            $zipName = "mpv-zh-CN-$tag-win64.zip"
+            $zipUrl = "https://github.com/$Repo/releases/download/$tag/$zipName"
+            $shaUrl = "https://github.com/$Repo/releases/download/$tag/SHA256SUMS.txt"
+            $zipSize = Get-RemoteFileSize $zipUrl $curlProxyArgs
+
+            if ($zipSize -gt 0) {
+                return [PSCustomObject]@{
+                    tag_name = $tag
+                    assets = @(
+                        [PSCustomObject]@{
+                            name = $zipName
+                            browser_download_url = $zipUrl
+                            size = $zipSize
+                        },
+                        [PSCustomObject]@{
+                            name = "SHA256SUMS.txt"
+                            browser_download_url = $shaUrl
+                            size = 0
+                        }
+                    )
+                }
+            }
+            # 若标准直链不存在（如旧版非标准 zip 命名），回退 API 获取资产列表，但已拿到 tag
+        }
     }
-    return ($jsonText | ConvertFrom-Json)
+
+    # 2. 回退到 GitHub API，并单独识别 HTTP 403/429 频率超限
+    $apiUrl = "https://api.github.com/repos/$Repo/releases/latest"
+    $tmpBody = Join-Path $env:TEMP ("mpv-api-" + [Guid]::NewGuid().ToString("N") + ".json")
+    try {
+        $apiCode = & curl.exe -sS --max-time 15 @curlProxyArgs -o $tmpBody -w "%{http_code}" -H "Accept: application/vnd.github+json" -H "User-Agent: mpv-zh-CN-updater" $apiUrl 2>$null
+        if ($LASTEXITCODE -ne 0) {
+            throw "无法连接到 GitHub，请检查网络或切换「启用更新代理」后重试。"
+        }
+        $apiCode = [string]$apiCode
+        if ($apiCode -eq "403" -or $apiCode -eq "429") {
+            throw "GitHub API 请求频率超限（HTTP $apiCode），当前出口 IP 已达每小时限额，请稍后再试或切换代理节点。"
+        }
+        if ($apiCode -ne "200" -or -not (Test-Path $tmpBody)) {
+            throw "获取最新版本信息失败（HTTP $apiCode），请检查网络或代理设置。"
+        }
+        $jsonText = Get-Content -Raw -Encoding UTF8 $tmpBody
+        if ([string]::IsNullOrWhiteSpace($jsonText)) {
+            throw "获取到的版本信息为空，请稍后重试。"
+        }
+        return ($jsonText | ConvertFrom-Json)
+    } finally {
+        Remove-Item -Path $tmpBody -Force -ErrorAction SilentlyContinue
+    }
 }
 
 function Show-UpdateGui {

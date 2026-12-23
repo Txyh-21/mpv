@@ -383,17 +383,57 @@ try {
         throw "最新 Release ($latestTag) 中未找到 Windows 压缩包。"
     }
 
-    # 3. 下载压缩包与校验文件
-    $tempRoot = Join-Path $env:TEMP ("mpv-update-" + [Guid]::NewGuid().ToString("N"))
+    # 3. 断点续传下载压缩包与校验文件
+    $cacheRoot = Join-Path $env:TEMP "mpv-update-cache"
+    $safeTag = ($latestTag -replace '[^a-zA-Z0-9._-]', '_')
+    $tempRoot = Join-Path $cacheRoot $safeTag
     New-Item -ItemType Directory -Path $tempRoot -Force | Out-Null
+
+    # 清理其他旧版本的残留下载缓存，仅保留当前目标版本的续传缓存
+    Get-ChildItem -Path $cacheRoot -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -ne $safeTag } | ForEach-Object {
+        Remove-Item -Path $_.FullName -Recurse -Force -ErrorAction SilentlyContinue
+    }
+
     $zipPath = Join-Path $tempRoot $zipAsset.name
     $extractDir = Join-Path $tempRoot "extracted"
+    $expectedSize = if ($zipAsset.size) { [int64]$zipAsset.size } else { 0 }
 
-    Write-Host "[3/5] 正在下载 $($zipAsset.name)..."
-    & curl.exe -fL --progress-bar @curlProxyArgs -o $zipPath $zipAsset.browser_download_url
-    if ($LASTEXITCODE -ne 0 -or -not (Test-Path $zipPath)) {
-        throw "下载更新包失败。"
+    function Invoke-DownloadZip([bool]$allowResume) {
+        $existingSize = if (Test-Path $zipPath) { (Get-Item $zipPath).Length } else { 0 }
+
+        if ($allowResume -and $existingSize -gt 0 -and $expectedSize -gt 0 -and $existingSize -eq $expectedSize) {
+            $mb = [math]::Round($existingSize / 1MB, 1)
+            Write-Host "[3/5] 检测到已完整下载的缓存包 ($mb MB)，跳过下载直接校验..." -ForegroundColor Green
+            return
+        }
+
+        if ($allowResume -and $existingSize -gt 0 -and $expectedSize -gt 0 -and $existingSize -gt $expectedSize) {
+            Remove-Item -Path $zipPath -Force -ErrorAction SilentlyContinue
+            $existingSize = 0
+        }
+
+        $resumeArgs = @()
+        if ($allowResume -and $existingSize -gt 0) {
+            $doneMb = [math]::Round($existingSize / 1MB, 1)
+            if ($expectedSize -gt 0) {
+                $totalMb = [math]::Round($expectedSize / 1MB, 1)
+                Write-Host "[3/5] 检测到上次中断的下载（已下载 $doneMb MB / $totalMb MB），正在从中断处继续..." -ForegroundColor Yellow
+            } else {
+                Write-Host "[3/5] 检测到上次中断的下载（已下载 $doneMb MB），正在从中断处继续..." -ForegroundColor Yellow
+            }
+            $resumeArgs = @("-C", "-")
+        } else {
+            Remove-Item -Path $zipPath -Force -ErrorAction SilentlyContinue
+            Write-Host "[3/5] 正在下载 $($zipAsset.name)..."
+        }
+
+        & curl.exe -fL --retry 3 --retry-delay 2 --progress-bar @resumeArgs @curlProxyArgs -o $zipPath $zipAsset.browser_download_url
+        if ($LASTEXITCODE -ne 0 -or -not (Test-Path $zipPath)) {
+            throw "下载更新包中断或失败。已保留当前下载进度，下次检查更新将自动从中断处继续。"
+        }
     }
+
+    Invoke-DownloadZip $true
 
     if ($shaAsset) {
         Write-Host "      正在校验 SHA-256 完整性..."
@@ -405,7 +445,13 @@ try {
                 $expectedHash = ($expectedLine -split "\s+")[0].Trim().ToUpperInvariant()
                 $actualHash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToUpperInvariant()
                 if ($expectedHash -ne $actualHash) {
-                    throw "SHA-256 校验失败！预期: $expectedHash，实际: $actualHash。已中止更新以保护现有文件。"
+                    Write-Host "      缓存文件 SHA-256 不一致，正在清除损坏缓存并重新下载..." -ForegroundColor Yellow
+                    Invoke-DownloadZip $false
+                    $actualHash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToUpperInvariant()
+                    if ($expectedHash -ne $actualHash) {
+                        Remove-Item -Path $zipPath -Force -ErrorAction SilentlyContinue
+                        throw "SHA-256 校验失败！预期: $expectedHash，实际: $actualHash。已中止更新以保护现有文件。"
+                    }
                 }
                 Write-Host "      SHA-256 校验通过。" -ForegroundColor Green
             }
@@ -414,6 +460,9 @@ try {
 
     # 4. 解压并安全替换（保留用户个人配置，并清理旧版本多余文件）
     Write-Host "[4/5] 正在解压并更新程序文件（保留个人配置）..."
+    if (Test-Path $extractDir) {
+        Remove-Item -Path $extractDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
     Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
 
     $preserveRelativePaths = @(

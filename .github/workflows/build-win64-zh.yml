@@ -61,6 +61,15 @@ jobs:
             'osc=no' \
             '# 如需隐藏 Windows 原生标题栏并改用 ModernZ 悬浮顶栏，可取消下一行注释：' \
             '# title-bar=no' \
+            '' \
+            '# 以下选项已内置为默认值，如需关闭或修改可取消对应行注释：' \
+            '# 字幕参与 HDR 色调映射（注意：字幕会被限制在画面内，黑边里的字幕会被裁掉）' \
+            '# blend-subtitles=yes' \
+            '# image-subs-hdr-peak=video' \
+            '# 记住上次播放位置（内置保存 7 天，超过 7 天未播放则从头播放）' \
+            '# save-position-on-quit=yes' \
+            '# 播放完后停留在最后一帧' \
+            '# keep-open=yes' \
             > "${CFG_DIR}/mpv.conf"
 
           # Default portable_config/script-opts/modernz.conf (zh-CN)
@@ -74,10 +83,12 @@ jobs:
             'volume_control=yes' \
             > "${CFG_DIR}/script-opts/modernz.conf"
 
-          # Auto-updater & ModernZ layout persistence
+          # Auto-updater, ModernZ layout persistence, smart SC sub selector, per-video sub-scale
           cp zh-cn-extras/mpv-updater.ps1 artifact/
           cp zh-cn-extras/updater.lua "${CFG_DIR}/scripts/"
           cp zh-cn-extras/modernz_persist.lua "${CFG_DIR}/scripts/"
+          cp zh-cn-extras/zh_sub_select.lua "${CFG_DIR}/scripts/"
+          cp zh-cn-extras/video_prefs.lua "${CFG_DIR}/scripts/"
           cp zh-cn-extras/updater.conf "${CFG_DIR}/script-opts/"
 
           # Strip unnecessary docs/license files from end-user package

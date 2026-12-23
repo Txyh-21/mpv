@@ -362,6 +362,7 @@ static const struct m_opt_choice_alternatives filter_windows[] = {
 };
 
 static const struct gl_video_opts gl_video_opts_def = {
+    .blend_subs = BLEND_SUBS_YES,
     .dither_algo = DITHER_FRUIT,
     .dither_size = 6,
     .temporal_dither_period = 1,

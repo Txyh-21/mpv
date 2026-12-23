@@ -21,6 +21,7 @@
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <fcntl.h>
+#include <time.h>
 
 #ifdef _WIN32
 #include <sys/utime.h>
@@ -304,6 +305,11 @@ void mp_write_watch_later_conf(struct MPContext *mpctx)
     if (!cur)
         goto exit;
 
+    if (mpctx->video_status == STATUS_EOF && mpctx->audio_status == STATUS_EOF) {
+        mp_delete_watch_later_conf(mpctx, cur->filename);
+        goto exit;
+    }
+
     struct demuxer *demux = mpctx->demuxer;
 
     conffile = mp_get_playback_resume_config_filename(mpctx, cur->filename);
@@ -414,6 +420,19 @@ exit:
     talloc_free(path);
 }
 
+#define WATCH_LATER_EXPIRE_SECONDS (7.0 * 24.0 * 60.0 * 60.0)
+
+static bool watch_later_expired(const char *fname)
+{
+    struct stat st;
+    if (stat(fname, &st) != 0)
+        return false;
+    time_t now = time(NULL);
+    if (now == (time_t)-1)
+        return false;
+    return difftime(now, st.st_mtime) > WATCH_LATER_EXPIRE_SECONDS;
+}
+
 bool mp_load_playback_resume(struct MPContext *mpctx, const char *file)
 {
     bool resume = false;
@@ -421,9 +440,14 @@ bool mp_load_playback_resume(struct MPContext *mpctx, const char *file)
         return resume;
     char *fname = mp_get_playback_resume_config_filename(mpctx, file);
     if (fname && mp_path_exists(fname)) {
-        if (mpctx->opts->position_check_mtime &&
-            !mp_is_url(bstr0(file)) && !check_mtime(file, fname))
-        {
+        if (mpctx->opts->position_check_mtime) {
+            if (!mp_is_url(bstr0(file)) && !check_mtime(file, fname)) {
+                talloc_free(fname);
+                return resume;
+            }
+        } else if (watch_later_expired(fname)) {
+            MP_INFO(mpctx, "Saved playback position expired (> 7 days); starting from beginning.\n");
+            unlink(fname);
             talloc_free(fname);
             return resume;
         }
@@ -453,6 +477,10 @@ struct playlist_entry *mp_check_playlist_resume(struct MPContext *mpctx,
         struct playlist_entry *e = playlist->entries[n];
         char *conf = mp_get_playback_resume_config_filename(mpctx, e->filename);
         bool exists = conf && mp_path_exists(conf);
+        if (exists && !mpctx->opts->position_check_mtime && watch_later_expired(conf)) {
+            unlink(conf);
+            exists = false;
+        }
         talloc_free(conf);
         if (exists)
             return e;

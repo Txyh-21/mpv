@@ -294,7 +294,7 @@ const struct m_sub_options gl_next_conf = {
 #if PL_API_VER >= 418
         .frame_interp_params = { PL_FRAME_INTERP_DEFAULTS },
 #endif
-        .image_subs_hdr_peak = 1000,
+        .image_subs_hdr_peak = -1,
         .target_hint = -1,
         .target_hint_strict = true,
     },

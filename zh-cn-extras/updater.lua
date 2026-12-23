@@ -196,6 +196,7 @@ local function open_updater_gui()
         args = {
             "powershell.exe",
             "-NoProfile",
+            "-STA",
             "-WindowStyle", "Hidden",
             "-ExecutionPolicy", "Bypass",
             "-File", script_path,

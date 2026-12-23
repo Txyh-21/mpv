@@ -89,13 +89,16 @@ jobs:
             'volume_control=yes' \
             > "${CFG_DIR}/script-opts/modernz.conf"
 
-          # Auto-updater, ModernZ layout persistence, smart SC sub selector, per-video sub-scale
+          # Auto-updater, ModernZ layout persistence, smart SC sub selector, per-video/global prefs, open dialog, autoload playlist
           cp zh-cn-extras/mpv-updater.ps1 artifact/
           cp zh-cn-extras/updater.lua "${CFG_DIR}/scripts/"
           cp zh-cn-extras/modernz_persist.lua "${CFG_DIR}/scripts/"
           cp zh-cn-extras/zh_sub_select.lua "${CFG_DIR}/scripts/"
           cp zh-cn-extras/video_prefs.lua "${CFG_DIR}/scripts/"
+          cp zh-cn-extras/open_dialog.lua "${CFG_DIR}/scripts/"
+          cp TOOLS/lua/autoload.lua "${CFG_DIR}/scripts/"
           cp zh-cn-extras/updater.conf "${CFG_DIR}/script-opts/"
+          cp zh-cn-extras/autoload.conf "${CFG_DIR}/script-opts/"
 
           # Strip unnecessary docs/license files from end-user package
           rm -f artifact/*.md artifact/LICENSE* artifact/README* artifact/COPYING* artifact/Copyright

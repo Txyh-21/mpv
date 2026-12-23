@@ -1181,8 +1181,6 @@ static const struct MPOpts mp_default_opts = {
         "speed",
         "pitch",
         "edition",
-        "volume",
-        "mute",
         "audio-delay",
         "gamma",
         "brightness",

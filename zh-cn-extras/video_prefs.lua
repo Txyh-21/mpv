@@ -173,9 +173,83 @@ local function cleanup_expired_watch_later()
     end
 end
 
+-- 全局记住播放器音量大小与静音状态 (portable_config/global_prefs.json)
+local global_applying = false
+local global_save_timer = nil
+local global_dirty = false
+
+local function get_global_prefs_path()
+    return mp.command_native({"expand-path", "~~/global_prefs.json"})
+end
+
+local function load_global_prefs()
+    local f = io.open(get_global_prefs_path(), "r")
+    if not f then
+        return
+    end
+    local raw = f:read("*a")
+    f:close()
+    local parsed = utils.parse_json(raw or "")
+    if type(parsed) ~= "table" then
+        return
+    end
+    global_applying = true
+    if type(parsed.volume) == "number" then
+        mp.set_property_number("volume", parsed.volume)
+    end
+    if type(parsed.mute) == "boolean" then
+        mp.set_property_bool("mute", parsed.mute)
+    end
+    global_applying = false
+end
+
+local function flush_global_prefs()
+    if global_save_timer then
+        global_save_timer:kill()
+        global_save_timer = nil
+    end
+    if not global_dirty then
+        return
+    end
+    global_dirty = false
+    local vol = mp.get_property_number("volume")
+    local mute = mp.get_property_bool("mute", false)
+    if not vol then
+        return
+    end
+    local encoded = utils.format_json({
+        volume = round3(vol),
+        mute = mute,
+    })
+    if not encoded then
+        return
+    end
+    local f = io.open(get_global_prefs_path(), "w")
+    if f then
+        f:write(encoded)
+        f:close()
+    end
+end
+
+local function on_global_audio_changed()
+    if global_applying then
+        return
+    end
+    global_dirty = true
+    if global_save_timer then
+        global_save_timer:kill()
+    end
+    global_save_timer = mp.add_timeout(0.3, flush_global_prefs)
+end
+
+load_global_prefs()
+
 mp.register_event("file-loaded", on_file_loaded)
 mp.register_event("end-file", on_end_file)
+mp.register_event("shutdown", flush_global_prefs)
 mp.observe_property("sub-scale", "number", on_scale_changed)
 mp.observe_property("secondary-sub-scale", "number", on_scale_changed)
+mp.observe_property("volume", "number", on_global_audio_changed)
+mp.observe_property("mute", "bool", on_global_audio_changed)
 
 mp.add_timeout(2, cleanup_expired_watch_later)

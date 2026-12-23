@@ -15,6 +15,24 @@ $ErrorActionPreference = "Stop"
 $ConfigPath = Join-Path $InstallDir "portable_config\script-opts\updater.conf"
 $LocalVerFile = Join-Path $InstallDir "version.txt"
 
+function Enable-HighDpi {
+    try {
+        Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class MpvUpdaterDpi {
+    [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr dpiContext);
+    [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+    public static void Enable() {
+        try { if (SetProcessDpiAwarenessContext(new IntPtr(-4))) return; } catch {}
+        try { SetProcessDPIAware(); } catch {}
+    }
+}
+"@ -ErrorAction SilentlyContinue
+        [MpvUpdaterDpi]::Enable()
+    } catch {}
+}
+
 function Read-UpdaterConfig {
     $cfg = @{
         auto_check = "yes"
@@ -89,127 +107,100 @@ function Get-LatestRelease([bool]$enableProxy, [string]$customProxy) {
     $apiUrl = "https://api.github.com/repos/$Repo/releases/latest"
     $jsonText = & curl.exe -fsSL --max-time 15 @curlProxyArgs -H "Accept: application/vnd.github+json" -H "User-Agent: mpv-zh-CN-updater" $apiUrl
     if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($jsonText)) {
-        throw "无法连接到 GitHub，请检查网络或切换「启用代理」后重试。"
+        throw "无法连接到 GitHub，请检查网络或切换「启用更新代理」后重试。"
     }
     return ($jsonText | ConvertFrom-Json)
 }
 
 function Show-UpdateGui {
-    Add-Type -AssemblyName System.Windows.Forms
-    Add-Type -AssemblyName System.Drawing
-    [System.Windows.Forms.Application]::EnableVisualStyles()
+    Enable-HighDpi
+    Add-Type -AssemblyName PresentationFramework
+    Add-Type -AssemblyName PresentationCore
+    Add-Type -AssemblyName WindowsBase
 
     $cfg = Read-UpdaterConfig
     $localVer = Get-LocalVersion
+    $initialProxy = ($cfg["use_proxy"] -eq "yes" -or $cfg["use_proxy"] -eq "true" -or $cfg["use_proxy"] -eq "1")
 
-    $form = New-Object System.Windows.Forms.Form
-    $form.Text = "mpv 检查更新"
-    $form.Size = New-Object System.Drawing.Size(430, 225)
-    $form.StartPosition = "CenterScreen"
-    $form.FormBorderStyle = "FixedDialog"
-    $form.MaximizeBox = $false
-    $form.MinimizeBox = $false
-    $form.TopMost = $true
-    $form.Font = New-Object System.Drawing.Font("Microsoft YaHei UI", 9)
+    [xml]$xaml = @"
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="mpv 检查更新"
+        Width="340"
+        SizeToContent="Height"
+        WindowStartupLocation="CenterScreen"
+        ResizeMode="NoResize"
+        Topmost="True"
+        Background="#F9F9F9"
+        FontFamily="Microsoft YaHei UI"
+        FontSize="13"
+        UseLayoutRounding="True"
+        SnapsToDevicePixels="True"
+        TextOptions.TextFormattingMode="Display"
+        TextOptions.TextRenderingMode="ClearType">
+    <StackPanel Margin="20,18,20,18">
+        <TextBlock Name="LblVer" Margin="0,0,0,12" Foreground="#1F1F1F"/>
+        <CheckBox Name="ChkProxy" Content="启用更新代理" Margin="0,0,0,18" VerticalContentAlignment="Center" Foreground="#1F1F1F"/>
+        <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+            <Button Name="BtnCheck" Content="检查更新" Width="88" Height="30" Margin="0,0,10,0" IsDefault="True"/>
+            <Button Name="BtnClose" Content="关闭" Width="76" Height="30" IsCancel="True"/>
+        </StackPanel>
+    </StackPanel>
+</Window>
+"@
 
-    $lblVer = New-Object System.Windows.Forms.Label
+    $reader = New-Object System.Xml.XmlNodeReader $xaml
+    $window = [Windows.Markup.XamlReader]::Load($reader)
+
+    $lblVer = $window.FindName("LblVer")
+    $chkProxy = $window.FindName("ChkProxy")
+    $btnCheck = $window.FindName("BtnCheck")
+    $btnClose = $window.FindName("BtnClose")
+
     $lblVer.Text = "当前版本：$localVer"
-    $lblVer.Location = New-Object System.Drawing.Point(20, 18)
-    $lblVer.Size = New-Object System.Drawing.Size(380, 22)
-    $form.Controls.Add($lblVer)
+    $chkProxy.IsChecked = $initialProxy
 
-    $chkProxy = New-Object System.Windows.Forms.CheckBox
-    $chkProxy.Text = "启用更新代理"
-    $chkProxy.Location = New-Object System.Drawing.Point(20, 48)
-    $chkProxy.Size = New-Object System.Drawing.Size(385, 24)
-    $chkProxy.Checked = ($cfg["use_proxy"] -eq "yes" -or $cfg["use_proxy"] -eq "true" -or $cfg["use_proxy"] -eq "1")
-    $form.Controls.Add($chkProxy)
-
-    $lblProxy = New-Object System.Windows.Forms.Label
-    $lblProxy.Text = "自定义代理（留空自动跟随系统代理）："
-    $lblProxy.Location = New-Object System.Drawing.Point(20, 78)
-    $lblProxy.Size = New-Object System.Drawing.Size(380, 20)
-    $form.Controls.Add($lblProxy)
-
-    $txtProxy = New-Object System.Windows.Forms.TextBox
-    $txtProxy.Text = $cfg["proxy_url"]
-    $txtProxy.Location = New-Object System.Drawing.Point(20, 100)
-    $txtProxy.Size = New-Object System.Drawing.Size(375, 24)
-    $txtProxy.Enabled = $chkProxy.Checked
-    $form.Controls.Add($txtProxy)
-
-    $lblStatus = New-Object System.Windows.Forms.Label
-    $lblStatus.Text = "就绪。调整代理设置后可直接点击「检查更新」。"
-    $lblStatus.ForeColor = [System.Drawing.Color]::DimGray
-    $lblStatus.Location = New-Object System.Drawing.Point(20, 130)
-    $lblStatus.Size = New-Object System.Drawing.Size(380, 20)
-    $form.Controls.Add($lblStatus)
-
-    $btnCheck = New-Object System.Windows.Forms.Button
-    $btnCheck.Text = "检查更新"
-    $btnCheck.Location = New-Object System.Drawing.Point(210, 156)
-    $btnCheck.Size = New-Object System.Drawing.Size(90, 28)
-    $form.Controls.Add($btnCheck)
-
-    $btnClose = New-Object System.Windows.Forms.Button
-    $btnClose.Text = "关闭"
-    $btnClose.Location = New-Object System.Drawing.Point(308, 156)
-    $btnClose.Size = New-Object System.Drawing.Size(87, 28)
-    $btnClose.Add_Click({ $form.Close() })
-    $form.Controls.Add($btnClose)
-
-    $saveCurrentProxy = {
-        $cfg["use_proxy"] = if ($chkProxy.Checked) { "yes" } else { "no" }
-        $cfg["proxy_url"] = $txtProxy.Text.Trim()
+    $saveProxy = {
+        $cfg["use_proxy"] = if ($chkProxy.IsChecked) { "yes" } else { "no" }
         Save-UpdaterConfig $cfg
     }
 
-    $chkProxy.Add_CheckedChanged({
-        $txtProxy.Enabled = $chkProxy.Checked
-        & $saveCurrentProxy
-        if ($chkProxy.Checked) {
-            $lblStatus.Text = "已启用更新代理并保存，可直接点击「检查更新」。"
-        } else {
-            $lblStatus.Text = "已关闭更新代理（直连模式），可直接点击「检查更新」。"
-        }
-    })
-
-    $txtProxy.Add_Leave({ & $saveCurrentProxy })
+    $chkProxy.Add_Checked($saveProxy)
+    $chkProxy.Add_Unchecked($saveProxy)
+    $btnClose.Add_Click({ $window.Close() })
 
     $btnCheck.Add_Click({
-        & $saveCurrentProxy
-        $btnCheck.Enabled = $false
-        $btnCheck.Text = "检查中..."
-        $lblStatus.Text = "正在连接 GitHub 获取最新版本信息..."
-        $form.Refresh()
+        & $saveProxy
+        $btnCheck.IsEnabled = $false
+        $btnCheck.Content = "检查中..."
+        $window.Dispatcher.Invoke([Action]{}, [System.Windows.Threading.DispatcherPriority]::Render)
 
         try {
-            $release = Get-LatestRelease $chkProxy.Checked $txtProxy.Text.Trim()
+            $useP = [bool]$chkProxy.IsChecked
+            $customP = [string]$cfg["proxy_url"]
+            $release = Get-LatestRelease $useP $customP
             $latestTag = [string]$release.tag_name
             $localVerNow = Get-LocalVersion
 
             if ($localVerNow -eq $latestTag) {
-                $lblStatus.Text = "当前已是最新版本 ($localVerNow)。"
-                [System.Windows.Forms.MessageBox]::Show(
-                    $form,
+                [System.Windows.MessageBox]::Show(
+                    $window,
                     "当前已是最新版本 ($localVerNow)，无需更新。",
                     "检查更新",
-                    [System.Windows.Forms.MessageBoxButtons]::OK,
-                    [System.Windows.Forms.MessageBoxIcon]::Information
+                    [System.Windows.MessageBoxButton]::OK,
+                    [System.Windows.MessageBoxImage]::Information
                 ) | Out-Null
             } else {
-                $lblStatus.Text = "发现新版本：$latestTag"
                 $msgText = "检测到新版本：$latestTag`n当前版本：$localVerNow`n`n是否立即下载并更新？（将保留你的个人配置）"
-                $answer = [System.Windows.Forms.MessageBox]::Show(
-                    $form,
+                $answer = [System.Windows.MessageBox]::Show(
+                    $window,
                     $msgText,
                     "发现新版本",
-                    [System.Windows.Forms.MessageBoxButtons]::YesNo,
-                    [System.Windows.Forms.MessageBoxIcon]::Question
+                    [System.Windows.MessageBoxButton]::YesNo,
+                    [System.Windows.MessageBoxImage]::Question
                 )
-                if ($answer -eq [System.Windows.Forms.DialogResult]::Yes) {
-                    $useProxyArg = if ($chkProxy.Checked) { "1" } else { "0" }
-                    $proxyUrlArg = $txtProxy.Text.Trim()
+                if ($answer -eq [System.Windows.MessageBoxResult]::Yes) {
+                    $useProxyArg = if ($useP) { "1" } else { "0" }
                     $argList = @(
                         "-NoProfile",
                         "-ExecutionPolicy", "Bypass",
@@ -219,34 +210,31 @@ function Show-UpdateGui {
                         "-MpvPid", "$MpvPid",
                         "-UseProxy", "$useProxyArg"
                     )
-                    if ($proxyUrlArg -ne "") {
-                        $argList += @("-ProxyUrl", "`"$proxyUrlArg`"")
+                    if (-not [string]::IsNullOrWhiteSpace($customP)) {
+                        $argList += @("-ProxyUrl", "`"$($customP.Trim())`"")
                     }
                     Start-Process -FilePath "powershell.exe" -ArgumentList ($argList -join " ")
-                    $form.Close()
+                    $window.Close()
                     return
                 }
             }
         } catch {
-            $lblStatus.Text = "检查失败，请确认网络或代理设置后重试。"
-            [System.Windows.Forms.MessageBox]::Show(
-                $form,
+            [System.Windows.MessageBox]::Show(
+                $window,
                 "检查更新失败：`n$($_.Exception.Message)",
                 "检查更新失败",
-                [System.Windows.Forms.MessageBoxButtons]::OK,
-                [System.Windows.Forms.MessageBoxIcon]::Warning
+                [System.Windows.MessageBoxButton]::OK,
+                [System.Windows.MessageBoxImage]::Warning
             ) | Out-Null
         } finally {
-            if (-not $form.IsDisposed) {
-                $btnCheck.Enabled = $true
-                $btnCheck.Text = "检查更新"
+            if ($window.IsLoaded) {
+                $btnCheck.IsEnabled = $true
+                $btnCheck.Content = "检查更新"
             }
         }
     })
 
-    $form.AcceptButton = $btnCheck
-    $form.CancelButton = $btnClose
-    [void]$form.ShowDialog()
+    [void]$window.ShowDialog()
 }
 
 if ($Gui) {
@@ -354,7 +342,8 @@ try {
         "portable_config\input.conf",
         "portable_config\script-opts\modernz.conf",
         "portable_config\script-opts\thumbfast.conf",
-        "portable_config\script-opts\updater.conf"
+        "portable_config\script-opts\updater.conf",
+        "portable_config\script-opts\autoload.conf"
     )
 
     Get-ChildItem -Path $extractDir -Recurse -File | ForEach-Object {

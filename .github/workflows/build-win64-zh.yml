@@ -21,6 +21,9 @@ jobs:
   build-win64-zh:
     name: Windows 64-bit (GPL Static, zh-CN + ModernZ)
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
     container:
       image: ghcr.io/ffmpeg-builds/ffmpeg-builds/win64-gpl:latest
       env:
@@ -152,7 +155,7 @@ jobs:
           elif [[ "${GITHUB_REF}" == refs/tags/* ]]; then
             RELEASE_TAG="${GITHUB_REF_NAME}"
           else
-            LAST_MINOR=$(git ls-remote --tags origin 'refs/tags/v1.*' | sed -n 's|.*refs/tags/v1\.\([0-9][0-9]*\)$|\1|p' | sort -n | tail -n 1)
+            LAST_MINOR=$(git -c safe.directory='*' tag -l 'v1.*' | sed -n 's/^v1\.\([0-9][0-9]*\)$/\1/p' | sort -n | tail -n 1)
             if [[ -z "${LAST_MINOR}" ]]; then
               RELEASE_TAG="v1.0"
             else

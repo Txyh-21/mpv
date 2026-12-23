@@ -5,7 +5,8 @@
     [int]$MpvPid = 0,
     [string]$UseProxy = "0",
     [string]$ProxyUrl = "",
-    [switch]$Gui
+    [switch]$Gui,
+    [switch]$CheckOnly
 )
 
 $ErrorActionPreference = "Stop"
@@ -17,19 +18,35 @@ $LocalVerFile = Join-Path $InstallDir "version.txt"
 
 function Enable-HighDpi {
     try {
-        Add-Type -TypeDefinition @"
-using System;
-using System.Runtime.InteropServices;
-public static class MpvUpdaterDpi {
-    [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr dpiContext);
-    [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
-    public static void Enable() {
-        try { if (SetProcessDpiAwarenessContext(new IntPtr(-4))) return; } catch {}
-        try { SetProcessDPIAware(); } catch {}
-    }
-}
-"@ -ErrorAction SilentlyContinue
-        [MpvUpdaterDpi]::Enable()
+        $dynAsm = New-Object System.Reflection.AssemblyName("MpvUpdaterDpiAsm")
+        $asmBuilder = [AppDomain]::CurrentDomain.DefineDynamicAssembly($dynAsm, [System.Reflection.Emit.AssemblyBuilderAccess]::Run)
+        $modBuilder = $asmBuilder.DefineDynamicModule("MpvUpdaterDpiMod")
+        $typeAttrs = [System.Reflection.TypeAttributes]::Public -bor [System.Reflection.TypeAttributes]::Abstract -bor [System.Reflection.TypeAttributes]::Sealed
+        $typeBuilder = $modBuilder.DefineType("MpvUpdaterDpi", $typeAttrs)
+        $methodAttrs = [System.Reflection.MethodAttributes]::Public -bor [System.Reflection.MethodAttributes]::Static -bor [System.Reflection.MethodAttributes]::PinvokeImpl
+        $m1 = $typeBuilder.DefinePInvokeMethod(
+            "SetProcessDpiAwarenessContext", "user32.dll", $methodAttrs,
+            [System.Reflection.CallingConventions]::Standard,
+            [bool], @([IntPtr]),
+            [System.Runtime.InteropServices.CallingConvention]::Winapi,
+            [System.Runtime.InteropServices.CharSet]::Auto
+        )
+        $m1.SetImplementationFlags([System.Reflection.MethodImplAttributes]::PreserveSig)
+        $m2 = $typeBuilder.DefinePInvokeMethod(
+            "SetProcessDPIAware", "user32.dll", $methodAttrs,
+            [System.Reflection.CallingConventions]::Standard,
+            [bool], @(),
+            [System.Runtime.InteropServices.CallingConvention]::Winapi,
+            [System.Runtime.InteropServices.CharSet]::Auto
+        )
+        $m2.SetImplementationFlags([System.Reflection.MethodImplAttributes]::PreserveSig)
+        $dpiType = $typeBuilder.CreateType()
+        try {
+            if ($dpiType::SetProcessDpiAwarenessContext([IntPtr](-4))) { return }
+        } catch {}
+        try {
+            $null = $dpiType::SetProcessDPIAware()
+        } catch {}
     } catch {}
 }
 
@@ -115,7 +132,7 @@ function Get-RemoteFileSize([string]$url, [string[]]$curlProxyArgs) {
     return [int64]0
 }
 
-function Get-LatestRelease([bool]$enableProxy, [string]$customProxy) {
+function Get-LatestRelease([bool]$enableProxy, [string]$customProxy, [bool]$includeSize = $true) {
     $curlProxyArgs = Get-CurlProxyArgs $enableProxy $customProxy
 
     # 1. 优先通过网页跳转 /releases/latest 读取 Location 中的 tag（完全不消耗 60 次/小时的 GitHub API 限额）
@@ -132,6 +149,12 @@ function Get-LatestRelease([bool]$enableProxy, [string]$customProxy) {
 
         if ($redirectUrl -match '/releases/tag/([^/?#]+)') {
             $tag = [Uri]::UnescapeDataString($Matches[1])
+            if (-not $includeSize) {
+                return [PSCustomObject]@{
+                    tag_name = $tag
+                    assets = @()
+                }
+            }
             $zipName = "mpv-zh-CN-$tag-win64.zip"
             $zipUrl = "https://github.com/$Repo/releases/download/$tag/$zipName"
             $shaUrl = "https://github.com/$Repo/releases/download/$tag/SHA256SUMS.txt"
@@ -156,6 +179,10 @@ function Get-LatestRelease([bool]$enableProxy, [string]$customProxy) {
             }
             # 若标准直链不存在（如旧版非标准 zip 命名），回退 API 获取资产列表，但已拿到 tag
         }
+    }
+
+    if (-not $includeSize) {
+        throw "无法连接到 GitHub，请检查网络或切换「启用更新代理」后重试。"
     }
 
     # 2. 回退到 GitHub API，并单独识别 HTTP 403/429 频率超限
@@ -319,72 +346,163 @@ function Show-UpdateGui {
     $chkProxy.Add_Unchecked($saveProxy)
     $btnClose.Add_Click({ $window.Close() })
 
-    $btnCheck.Add_Click({
-        & $saveProxy
-        $btnCheck.IsEnabled = $false
-        $btnCheck.Content = "检查中..."
-        $window.Dispatcher.Invoke([Action]{}, [System.Windows.Threading.DispatcherPriority]::Render)
+    $script:checkState = @{
+        ps = $null
+        async = $null
+        timer = $null
+        useP = $false
+        customP = ""
+    }
 
-        try {
-            $useP = [bool]$chkProxy.IsChecked
-            $customP = [string]$cfg["proxy_url"]
-            $release = Get-LatestRelease $useP $customP
-            $latestTag = [string]$release.tag_name
-            $localVerNow = Get-LocalVersion
-
-            if ($localVerNow -eq $latestTag) {
-                [System.Windows.MessageBox]::Show(
-                    $window,
-                    "当前已是最新版本 ($localVerNow)，无需更新。",
-                    "检查更新",
-                    [System.Windows.MessageBoxButton]::OK,
-                    [System.Windows.MessageBoxImage]::Information
-                ) | Out-Null
-            } else {
-                $msgText = "检测到新版本：$latestTag`n当前版本：$localVerNow`n`n是否立即下载并更新？（将保留你的个人配置）"
-                $answer = [System.Windows.MessageBox]::Show(
-                    $window,
-                    $msgText,
-                    "发现新版本",
-                    [System.Windows.MessageBoxButton]::YesNo,
-                    [System.Windows.MessageBoxImage]::Question
-                )
-                if ($answer -eq [System.Windows.MessageBoxResult]::Yes) {
-                    $useProxyArg = if ($useP) { "1" } else { "0" }
-                    $argList = @(
-                        "-NoProfile",
-                        "-ExecutionPolicy", "Bypass",
-                        "-File", "`"$PSCommandPath`"",
-                        "-InstallDir", "`"$InstallDir`"",
-                        "-Repo", "`"$Repo`"",
-                        "-MpvPid", "$MpvPid",
-                        "-UseProxy", "$useProxyArg"
-                    )
-                    if (-not [string]::IsNullOrWhiteSpace($customP)) {
-                        $argList += @("-ProxyUrl", "`"$($customP.Trim())`"")
-                    }
-                    Start-Process -FilePath "powershell.exe" -ArgumentList ($argList -join " ")
-                    $window.Close()
-                    return
-                }
-            }
-        } catch {
-            [System.Windows.MessageBox]::Show(
-                $window,
-                "检查更新失败：`n$($_.Exception.Message)",
-                "检查更新失败",
-                [System.Windows.MessageBoxButton]::OK,
-                [System.Windows.MessageBoxImage]::Warning
-            ) | Out-Null
-        } finally {
-            if ($window.IsLoaded) {
-                $btnCheck.IsEnabled = $true
-                $btnCheck.Content = "检查更新"
-            }
+    $window.Add_Closed({
+        if ($script:checkState.timer) { $script:checkState.timer.Stop() }
+        if ($script:checkState.ps) {
+            try { $script:checkState.ps.Stop() } catch {}
+            try { $script:checkState.ps.Dispose() } catch {}
         }
     })
 
+    $btnCheck.Add_Click({
+        if ($script:checkState.ps) { return }
+        & $saveProxy
+        $btnCheck.IsEnabled = $false
+        $chkProxy.IsEnabled = $false
+        $btnCheck.Content = "检查中..."
+
+        $useP = [bool]$chkProxy.IsChecked
+        $customP = [string]$cfg["proxy_url"]
+        $curlProxyArgs = Get-CurlProxyArgs $useP $customP
+        $webUrl = "https://github.com/$Repo/releases/latest"
+
+        $ps = [powershell]::Create()
+        [void]$ps.AddScript({
+            param([string]$url, [string[]]$proxyArgs)
+            $webOut = & curl.exe -sS --max-time 15 @proxyArgs -o NUL -w "%{http_code}`n%{redirect_url}" -H "User-Agent: mpv-zh-CN-updater" $url 2>$null
+            if ($LASTEXITCODE -ne 0 -or -not $webOut) {
+                return @{ Ok = $false; Error = "无法连接到 GitHub，请检查网络或切换「启用更新代理」后重试。" }
+            }
+            $lines = @($webOut -split "`r?`n")
+            $httpCode = if ($lines.Count -ge 1) { $lines[0].Trim() } else { "" }
+            $redirectUrl = if ($lines.Count -ge 2) { $lines[1].Trim() } else { "" }
+            if ($httpCode -eq "403" -or $httpCode -eq "429") {
+                return @{ Ok = $false; Error = "请求频率超限（HTTP $httpCode），请稍后重试或切换代理节点。" }
+            }
+            if ($redirectUrl -match '/releases/tag/([^/?#]+)') {
+                return @{ Ok = $true; Tag = [Uri]::UnescapeDataString($Matches[1]) }
+            }
+            return @{ Ok = $false; Error = "获取最新版本信息失败（HTTP $httpCode），请检查网络或代理设置。" }
+        }).AddArgument($webUrl).AddArgument($curlProxyArgs)
+
+        $timer = New-Object System.Windows.Threading.DispatcherTimer
+        $timer.Interval = [TimeSpan]::FromMilliseconds(50)
+        $script:checkState.ps = $ps
+        $script:checkState.async = $ps.BeginInvoke()
+        $script:checkState.timer = $timer
+        $script:checkState.useP = $useP
+        $script:checkState.customP = $customP
+
+        $timer.Add_Tick({
+            $st = $script:checkState
+            if (-not $st.async -or -not $st.async.IsCompleted) { return }
+            $st.timer.Stop()
+            $psDone = $st.ps
+            $asyncDone = $st.async
+            $usePDone = $st.useP
+            $customPDone = $st.customP
+            $st.ps = $null
+            $st.async = $null
+            $st.timer = $null
+
+            try {
+                $res = $psDone.EndInvoke($asyncDone) | Select-Object -Last 1
+                if (-not $res -or -not $res.Ok) {
+                    $errMsg = if ($res -and $res.Error) { $res.Error } else { "未知错误" }
+                    [System.Windows.MessageBox]::Show(
+                        $window,
+                        "检查更新失败：`n$errMsg",
+                        "检查更新失败",
+                        [System.Windows.MessageBoxButton]::OK,
+                        [System.Windows.MessageBoxImage]::Warning
+                    ) | Out-Null
+                } else {
+                    $latestTag = [string]$res.Tag
+                    $localVerNow = Get-LocalVersion
+                    if ($localVerNow -eq $latestTag) {
+                        [System.Windows.MessageBox]::Show(
+                            $window,
+                            "当前已是最新版本 ($localVerNow)，无需更新。",
+                            "检查更新",
+                            [System.Windows.MessageBoxButton]::OK,
+                            [System.Windows.MessageBoxImage]::Information
+                        ) | Out-Null
+                    } else {
+                        $msgText = "检测到新版本：$latestTag`n当前版本：$localVerNow`n`n是否立即下载并更新？（将保留你的个人配置）"
+                        $answer = [System.Windows.MessageBox]::Show(
+                            $window,
+                            $msgText,
+                            "发现新版本",
+                            [System.Windows.MessageBoxButton]::YesNo,
+                            [System.Windows.MessageBoxImage]::Question
+                        )
+                        if ($answer -eq [System.Windows.MessageBoxResult]::Yes) {
+                            $useProxyArg = if ($usePDone) { "1" } else { "0" }
+                            $installArg = if ($InstallDir.EndsWith("\")) { "$InstallDir\" } else { $InstallDir }
+                            $argList = @(
+                                "-NoProfile",
+                                "-ExecutionPolicy", "Bypass",
+                                "-File", "`"$PSCommandPath`"",
+                                "-InstallDir", "`"$installArg`"",
+                                "-Repo", "`"$Repo`"",
+                                "-MpvPid", "$MpvPid",
+                                "-UseProxy", "$useProxyArg"
+                            )
+                            if (-not [string]::IsNullOrWhiteSpace($customPDone)) {
+                                $argList += @("-ProxyUrl", "`"$($customPDone.Trim())`"")
+                            }
+                            Start-Process -FilePath "powershell.exe" -ArgumentList ($argList -join " ")
+                            $window.Close()
+                            return
+                        }
+                    }
+                }
+            } catch {
+                [System.Windows.MessageBox]::Show(
+                    $window,
+                    "检查更新失败：`n$($_.Exception.Message)",
+                    "检查更新失败",
+                    [System.Windows.MessageBoxButton]::OK,
+                    [System.Windows.MessageBoxImage]::Warning
+                ) | Out-Null
+            } finally {
+                try { $psDone.Dispose() } catch {}
+                if ($window.IsLoaded) {
+                    $btnCheck.IsEnabled = $true
+                    $chkProxy.IsEnabled = $true
+                    $btnCheck.Content = "检查更新"
+                }
+            }
+        })
+        $timer.Start()
+    })
+
     [void]$window.ShowDialog()
+}
+
+if ($CheckOnly) {
+    $enableProxy = ($UseProxy -eq "1" -or $UseProxy -eq "true" -or $UseProxy -eq "yes")
+    try {
+        $rel = Get-LatestRelease $enableProxy $ProxyUrl $false
+        Write-Output ("OK`t" + [string]$rel.tag_name)
+        exit 0
+    } catch {
+        $m = $_.Exception.Message
+        if ($m -match 'HTTP (403|429)') {
+            Write-Output ("RATELIMIT`t" + $Matches[1])
+            exit 2
+        }
+        Write-Output ("ERROR`t" + $m)
+        exit 1
+    }
 }
 
 if ($Gui) {

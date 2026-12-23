@@ -843,7 +843,7 @@ static void perform_check(const WCHAR *repo, BOOL use_proxy, const WCHAR *custom
 
     /* Do not follow redirect: read Location header directly from the 302 response */
     DWORD disable_flags = WINHTTP_DISABLE_REDIRECTS;
-    WinHttpSetOption(hRequest, WINHTTP_OPTION_DISABLE_REDIRECTS, &disable_flags, sizeof(disable_flags));
+    WinHttpSetOption(hRequest, WINHTTP_OPTION_DISABLE_FEATURE, &disable_flags, sizeof(disable_flags));
 
     BOOL ok = WinHttpSendRequest(hRequest,
                                  WINHTTP_NO_ADDITIONAL_HEADERS, 0,

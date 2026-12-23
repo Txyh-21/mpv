@@ -179,6 +179,20 @@ jobs:
           sha256sum "${ZIP_NAME}" > SHA256SUMS.txt
           cat SHA256SUMS.txt
           ls -lh "${ZIP_NAME}"
+          # Build release notes from zh-cn-extras/RELEASE_NOTES.md (fallback to git log since previous tag)
+          if [[ -s zh-cn-extras/RELEASE_NOTES.md ]]; then
+            cp zh-cn-extras/RELEASE_NOTES.md release_notes.md
+          else
+            PREV_TAG=$(git -c safe.directory='*' tag -l 'v1.*' | grep -vx "${RELEASE_TAG}" | sort -V | tail -n 1 || true)
+            printf '### 本次更新内容 (%s)\n\n' "${RELEASE_TAG}" > release_notes.md
+            if [[ -n "${PREV_TAG}" ]]; then
+              git -c safe.directory='*' log --no-merges --pretty=format:'- %s (%h)' "${PREV_TAG}..HEAD" >> release_notes.md
+            else
+              git -c safe.directory='*' log -n 10 --no-merges --pretty=format:'- %s (%h)' >> release_notes.md
+            fi
+            printf '\n' >> release_notes.md
+          fi
+
           echo "zip_name=${ZIP_NAME}" >> "$GITHUB_OUTPUT"
           echo "version=${VER}" >> "$GITHUB_OUTPUT"
           echo "release_tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
@@ -198,20 +212,7 @@ jobs:
           target_commitish: ${{ github.sha }}
           name: "mpv 简体中文汉化版 ${{ steps.package.outputs.release_tag }} (${{ steps.package.outputs.version }})"
           make_latest: true
-          body: |
-            基于官方 `mpv-player/mpv` 源码级简体中文汉化，使用官方静态构建环境编译（零外部 DLL 依赖），解压即用。
-
-            ### 主要特性
-            - **完整简体中文界面**：Windows 原生右键菜单、交互式选择器、统计信息面板、内置控制台、C 源码级 OSD 提示与窗口标题全汉化
-            - **ModernZ 简体中文现代控制条 + thumbfast 缩略图预览**：右键「视图」可实时切换布局（默认 / 紧凑 / 迷你 / 仅进度条）与图标主题，切换自动持久化记住
-            - **内置图形化检查更新**：右键「工具 → 检查更新...」打开原生中文窗口，支持自由勾选/关闭更新代理并一键升级（自动校验 SHA-256 并保留个人配置）
-            - **开箱即用的舒适默认项**：
-              - 上/下方向键调整音量（±5%），默认关闭中间旧版 OSD 进度条
-              - 字幕参与 HDR 色调映射（`blend-subtitles=yes`、`image-subs-hdr-peak=video`）
-              - 智能内容与格式识别优先加载简体中文字幕（不依赖文件名 `zh`/`cn`）
-              - 记住上次播放位置（7 天内续播，超过 7 天或已看完则从头播放）
-              - 每个视频独立记住字幕大小（`sub-scale`）
-              - 播放完成后停留在最后一帧（`keep-open=yes`）
+          body_path: release_notes.md
           files: |
             ${{ steps.package.outputs.zip_name }}
             SHA256SUMS.txt

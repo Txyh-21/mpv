@@ -6358,6 +6358,8 @@ static void cmd_playlist_next_prev(void *p)
     }
 
     mp_set_playlist_entry(mpctx, e);
+    if (e && mpctx->opts->pause)
+        set_pause_state(mpctx, false);
     if (cmd->on_osd & MP_ON_OSD_MSG)
         mpctx->add_osd_seek_info |= OSD_SEEK_INFO_CURRENT_FILE;
 }
@@ -6398,6 +6400,8 @@ static void cmd_playlist_next_prev_playlist(void *p)
     }
 
     mp_set_playlist_entry(mpctx, entry);
+    if (mpctx->opts->pause)
+        set_pause_state(mpctx, false);
     if (cmd->on_osd & MP_ON_OSD_MSG)
         mpctx->add_osd_seek_info |= OSD_SEEK_INFO_CURRENT_FILE;
 }
@@ -6413,10 +6417,14 @@ static void cmd_playlist_play_index(void *p)
     if (pos == -2)
         pos = playlist_entry_to_index(pl, pl->current);
 
-    if (preserve_options && pl->current && pos == pl->current->pl_index)
+    bool reloading = preserve_options && pl->current && pos == pl->current->pl_index;
+    if (reloading)
         pl->current->reloading = true;
 
-    mp_set_playlist_entry(mpctx, playlist_entry_from_index(pl, pos));
+    struct playlist_entry *entry = playlist_entry_from_index(pl, pos);
+    mp_set_playlist_entry(mpctx, entry);
+    if (entry && !reloading && mpctx->opts->pause)
+        set_pause_state(mpctx, false);
     if (cmd->on_osd & MP_ON_OSD_MSG)
         mpctx->add_osd_seek_info |= OSD_SEEK_INFO_CURRENT_FILE;
 }

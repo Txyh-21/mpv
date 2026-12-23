@@ -2,6 +2,12 @@ name: Build mpv Windows 64-bit (zh-CN)
 
 on:
   workflow_dispatch:
+    inputs:
+      version:
+        description: "发布版本号（如 v1.0、v1.1；留空自动按 v1.x 递增）"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: write
@@ -101,15 +107,25 @@ jobs:
         run: |
           VERSION_FILE=$(find . -path "*/common/version.h" -type f | head -n 1)
           VER=$(grep VERSION "$VERSION_FILE" | cut -d'"' -f2 | tr ' /' '--')
-          DATE=$(date -u +%Y%m%d)
-          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+
+          INPUT_VER="${{ inputs.version }}"
+          if [[ -n "${INPUT_VER}" ]]; then
+            RELEASE_TAG="${INPUT_VER}"
+          elif [[ "${GITHUB_REF}" == refs/tags/* ]]; then
             RELEASE_TAG="${GITHUB_REF_NAME}"
           else
-            RELEASE_TAG="zh-cn-${GITHUB_RUN_NUMBER}"
+            git fetch --tags --force || true
+            LAST_MINOR=$(git tag -l 'v1.*' | sed -n 's/^v1\.\([0-9][0-9]*\)$/\1/p' | sort -n | tail -n 1)
+            if [[ -z "${LAST_MINOR}" ]]; then
+              RELEASE_TAG="v1.0"
+            else
+              RELEASE_TAG="v1.$((LAST_MINOR + 1))"
+            fi
           fi
+
           printf '%s\n' "${RELEASE_TAG}" > artifact/version.txt
 
-          ZIP_NAME="mpv-zh-CN-${VER}-${DATE}-win64.zip"
+          ZIP_NAME="mpv-zh-CN-${RELEASE_TAG}-win64.zip"
           python3 -c '
           import os, sys, zipfile
           src, dst = sys.argv[1], sys.argv[2]
@@ -130,7 +146,7 @@ jobs:
       - name: Upload Windows 64-bit Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: mpv-win64-zh-CN
+          name: mpv-win64-${{ steps.package.outputs.release_tag }}
           path: |
             ${{ steps.package.outputs.zip_name }}
             SHA256SUMS.txt
@@ -139,18 +155,23 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.package.outputs.release_tag }}
-          name: "mpv 简体中文汉化版 (${{ steps.package.outputs.version }})"
+          target_commitish: ${{ github.sha }}
+          name: "mpv 简体中文汉化版 ${{ steps.package.outputs.release_tag }} (${{ steps.package.outputs.version }})"
           make_latest: true
           body: |
-            基于官方 `mpv-player/mpv` 源码级简体中文汉化，使用官方静态构建环境编译（零外部 DLL 依赖），并已预装 **ModernZ 简体中文现代控制条 + thumbfast 进度条缩略图预览 + 内置自动更新（支持可选代理）**（位于 `portable_config/`，解压即用）。
+            基于官方 `mpv-player/mpv` 源码级简体中文汉化，使用官方静态构建环境编译（零外部 DLL 依赖），解压即用。
 
-            包含：
-            - Windows 原生右键菜单汉化（`etc/menu.conf`），支持右键「视图」实时切换 ModernZ 布局（默认/紧凑/迷你/仅进度条）与图标主题
-            - 内置自动更新（右键「工具 → 更新」可手动检查/立即更新、一键勾选启用或关闭代理，更新时自动校验 SHA-256 并保留个人配置）
-            - ModernZ 简体中文现代控制条（全宽进度条、快进/快退、音量滑块、Fluent 图标）+ `thumbfast` 缩略图预览
-            - 底部控制条原生 OSC 汉化（`player/lua/osc.lua`，删掉 `portable_config/mpv.conf` 里的 `osc=no` 即可切回原版）
-            - 交互式选择器与动态菜单汉化（`player/lua/select.lua`）、统计信息面板汉化（`player/lua/stats.lua`）、内置控制台提示汉化（`player/lua/console.lua`）
-            - C 源码级 OSD 提示、章节提示、截图提示与默认窗口标题汉化
+            ### 主要特性
+            - **完整简体中文界面**：Windows 原生右键菜单、交互式选择器、统计信息面板、内置控制台、C 源码级 OSD 提示与窗口标题全汉化
+            - **ModernZ 简体中文现代控制条 + thumbfast 缩略图预览**：右键「视图」可实时切换布局（默认 / 紧凑 / 迷你 / 仅进度条）与图标主题，切换自动持久化记住
+            - **内置图形化检查更新**：右键「工具 → 检查更新...」打开原生中文窗口，支持自由勾选/关闭更新代理并一键升级（自动校验 SHA-256 并保留个人配置）
+            - **开箱即用的舒适默认项**：
+              - 上/下方向键调整音量（±5%），默认关闭中间旧版 OSD 进度条
+              - 字幕参与 HDR 色调映射（`blend-subtitles=yes`、`image-subs-hdr-peak=video`）
+              - 智能内容与格式识别优先加载简体中文字幕（不依赖文件名 `zh`/`cn`）
+              - 记住上次播放位置（7 天内续播，超过 7 天或已看完则从头播放）
+              - 每个视频独立记住字幕大小（`sub-scale`）
+              - 播放完成后停留在最后一帧（`keep-open=yes`）
           files: |
             ${{ steps.package.outputs.zip_name }}
             SHA256SUMS.txt

@@ -11,7 +11,7 @@ local utils = require "mp.utils"
 local options = require "mp.options"
 
 local REPO = "Txyh-21/mpv"
-local API_URL = "https://api.github.com/repos/" .. REPO .. "/releases/latest"
+local LATEST_WEB_URL = "https://github.com/" .. REPO .. "/releases/latest"
 
 local o = {
     auto_check = true,
@@ -139,9 +139,10 @@ local function silent_auto_check()
     resolve_proxy(function(proxy_addr)
         local args = {
             "curl.exe",
-            "-fsSL",
+            "-sS",
             "--max-time", "12",
-            "-H", "Accept: application/vnd.github+json",
+            "-o", "NUL",
+            "-w", "%{http_code}\n%{redirect_url}",
             "-H", "User-Agent: mpv-zh-CN-updater",
         }
         if o.use_proxy and proxy_addr and proxy_addr ~= "" then
@@ -151,7 +152,7 @@ local function silent_auto_check()
             table.insert(args, "--noproxy")
             table.insert(args, "*")
         end
-        table.insert(args, API_URL)
+        table.insert(args, LATEST_WEB_URL)
 
         mp.command_native_async({
             name = "subprocess",
@@ -164,12 +165,16 @@ local function silent_auto_check()
                 msg.verbose("Silent update check failed: " .. tostring(res and res.stderr or "unknown"))
                 return
             end
-            local data = utils.parse_json(res.stdout)
-            if type(data) ~= "table" or not data.tag_name then
+            local http_code, redirect_url = res.stdout:match("^(%d+)\r?\n([^\r\n]*)")
+            if http_code == "403" or http_code == "429" then
+                msg.warn("Update check rate limited (HTTP " .. tostring(http_code) .. ")")
+                return
+            end
+            local latest_tag = redirect_url and redirect_url:match("/releases/tag/([^/?#]+)")
+            if not latest_tag or latest_tag == "" then
                 return
             end
             write_file(get_cache_path(), tostring(os.time()))
-            local latest_tag = tostring(data.tag_name)
             local local_ver = get_local_version()
             if not local_ver or local_ver ~= latest_tag then
                 mp.osd_message("发现新版本: " .. latest_tag .. "（可在右键「工具 → 检查更新...」中升级）", 5)

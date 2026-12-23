@@ -126,24 +126,103 @@ function Show-UpdateGui {
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="mpv 检查更新"
-        Width="340"
+        Width="350"
         SizeToContent="Height"
         WindowStartupLocation="CenterScreen"
         ResizeMode="NoResize"
         Topmost="True"
-        Background="#F9F9F9"
+        Background="#F3F3F3"
         FontFamily="Microsoft YaHei UI"
         FontSize="13"
         UseLayoutRounding="True"
         SnapsToDevicePixels="True"
         TextOptions.TextFormattingMode="Display"
         TextOptions.TextRenderingMode="ClearType">
-    <StackPanel Margin="20,18,20,18">
-        <TextBlock Name="LblVer" Margin="0,0,0,12" Foreground="#1F1F1F"/>
-        <CheckBox Name="ChkProxy" Content="启用更新代理" Margin="0,0,0,18" VerticalContentAlignment="Center" Foreground="#1F1F1F"/>
+    <Window.Resources>
+        <Style x:Key="PrimaryButtonStyle" TargetType="Button">
+            <Setter Property="Background" Value="#0067C0"/>
+            <Setter Property="Foreground" Value="#FFFFFF"/>
+            <Setter Property="BorderBrush" Value="#0067C0"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Padding" Value="16,6"/>
+            <Setter Property="MinWidth" Value="92"/>
+            <Setter Property="Height" Value="32"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Bd"
+                                Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                CornerRadius="6">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" Margin="{TemplateBinding Padding}"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="#1975C5"/>
+                                <Setter TargetName="Bd" Property="BorderBrush" Value="#1975C5"/>
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="#005A9E"/>
+                                <Setter TargetName="Bd" Property="BorderBrush" Value="#005A9E"/>
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter TargetName="Bd" Property="Background" Value="#CCCCCC"/>
+                                <Setter TargetName="Bd" Property="BorderBrush" Value="#CCCCCC"/>
+                                <Setter Property="Foreground" Value="#666666"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="SecondaryButtonStyle" TargetType="Button">
+            <Setter Property="Background" Value="#FFFFFF"/>
+            <Setter Property="Foreground" Value="#1F1F1F"/>
+            <Setter Property="BorderBrush" Value="#D6D6D6"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Padding" Value="16,6"/>
+            <Setter Property="MinWidth" Value="78"/>
+            <Setter Property="Height" Value="32"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Bd"
+                                Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                CornerRadius="6">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" Margin="{TemplateBinding Padding}"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="#F9F9F9"/>
+                                <Setter TargetName="Bd" Property="BorderBrush" Value="#BFBFBF"/>
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="#EDEDED"/>
+                                <Setter TargetName="Bd" Property="BorderBrush" Value="#B0B0B0"/>
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter TargetName="Bd" Property="Background" Value="#F5F5F5"/>
+                                <Setter Property="Foreground" Value="#9E9E9E"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+    </Window.Resources>
+
+    <StackPanel Margin="22,20,22,20">
+        <TextBlock Name="LblVer" Margin="0,0,0,14" Foreground="#1F1F1F" FontSize="13.5"/>
+        <CheckBox Name="ChkProxy" Content="启用更新代理" Margin="0,0,0,22" VerticalContentAlignment="Center" Foreground="#1F1F1F" Cursor="Hand"/>
         <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
-            <Button Name="BtnCheck" Content="检查更新" Width="88" Height="30" Margin="0,0,10,0" IsDefault="True"/>
-            <Button Name="BtnClose" Content="关闭" Width="76" Height="30" IsCancel="True"/>
+            <Button Name="BtnCheck" Content="检查更新" Style="{StaticResource PrimaryButtonStyle}" Margin="0,0,10,0" IsDefault="True"/>
+            <Button Name="BtnClose" Content="关闭" Style="{StaticResource SecondaryButtonStyle}" IsCancel="True"/>
         </StackPanel>
     </StackPanel>
 </Window>

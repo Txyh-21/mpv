@@ -109,6 +109,8 @@ jobs:
           printf '%s\n' \
             '# 禁用原生 OSC，启用 ModernZ 现代中文控制条' \
             'osc=no' \
+            '# 默认启用安全硬件解码，降低 CPU 占用并提升高码率视频播放与拖动窗口流畅度' \
+            'hwdec=auto-safe' \
             '# 如需隐藏 Windows 原生标题栏并改用 ModernZ 悬浮顶栏，可取消下一行注释：' \
             '# title-bar=no' \
             '' \

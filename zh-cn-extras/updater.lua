@@ -245,16 +245,22 @@ local function open_updater_gui()
 
     -- Fast path: instant native Win32 GUI (no PowerShell/csc.exe/WPF overhead)
     if file_exists(gui_exe) then
+        local args = {
+            gui_exe,
+            "--install-dir", mpv_dir,
+            "--repo", REPO,
+            "--mpv-pid", tostring(pid),
+        }
+        local wid = mp.get_property_number("window-id")
+        if wid and wid > 0 then
+            table.insert(args, "--owner-hwnd")
+            table.insert(args, string.format("%.0f", wid))
+        end
         mp.command_native_async({
             name = "subprocess",
             playback_only = false,
             detach = true,
-            args = {
-                gui_exe,
-                "--install-dir", mpv_dir,
-                "--repo", REPO,
-                "--mpv-pid", tostring(pid),
-            },
+            args = args,
         }, function() end)
         return
     end

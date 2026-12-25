@@ -1374,8 +1374,11 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam,
         if (!w32->current_fs && !IsMaximized(w32->window) && !IsMinimized(w32->window))
             w32->windowed_rect = w32->current_rect;
 
-        // Window may intersect with new monitors (see VOCTRL_GET_DISPLAY_NAMES)
-        signal_events(w32, VO_EVENT_WIN_STATE);
+        // Window may intersect with new monitors (see VOCTRL_GET_DISPLAY_NAMES).
+        // Avoid firing per-pixel during interactive drag; WM_EXITSIZEMOVE resyncs
+        // once dragging ends, and update_display_info() still signals on monitor change.
+        if (!w32->moving)
+            signal_events(w32, VO_EVENT_WIN_STATE);
 
         update_display_info(w32);  // if we moved between monitors
         break;
@@ -1415,6 +1418,7 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam,
         w32->moving = false;
         if (w32->pending_resize)
             window_resize(w32);
+        signal_events(w32, VO_EVENT_WIN_STATE);
         break;
     case WM_SIZE: {
         const int w = LOWORD(lParam), h = HIWORD(lParam);

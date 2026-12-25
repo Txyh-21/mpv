@@ -127,16 +127,26 @@ jobs:
             'volume_control=yes' \
             > "${CFG_DIR}/script-opts/modernz.conf"
 
-          # Auto-updater, ModernZ layout persistence, smart SC sub selector, per-video/global prefs, open dialog, autoload playlist
+          # Auto-updater, ModernZ layout persistence, smart SC sub selector, per-video/global prefs, open dialog, autoload playlist, AI subtitle translator
           cp zh-cn-extras/mpv-updater.ps1 artifact/
           cp zh-cn-extras/updater.lua "${CFG_DIR}/scripts/"
           cp zh-cn-extras/modernz_persist.lua "${CFG_DIR}/scripts/"
           cp zh-cn-extras/zh_sub_select.lua "${CFG_DIR}/scripts/"
           cp zh-cn-extras/video_prefs.lua "${CFG_DIR}/scripts/"
           cp zh-cn-extras/open_dialog.lua "${CFG_DIR}/scripts/"
+          cp zh-cn-extras/ai_sub_translate.lua "${CFG_DIR}/scripts/"
           cp TOOLS/lua/autoload.lua "${CFG_DIR}/scripts/"
           cp zh-cn-extras/updater.conf "${CFG_DIR}/script-opts/"
           cp zh-cn-extras/autoload.conf "${CFG_DIR}/script-opts/"
+
+          # Local OpenCC Simplified/Traditional Chinese dictionaries (Apache-2.0, zero API needed for S2T/T2S)
+          git clone --depth=1 https://github.com/BYVoid/OpenCC.git /tmp/mpv-extras/OpenCC
+          mkdir -p "${CFG_DIR}/ai-sub-dict"
+          cp /tmp/mpv-extras/OpenCC/data/dictionary/STCharacters.txt \
+             /tmp/mpv-extras/OpenCC/data/dictionary/STPhrases.txt \
+             /tmp/mpv-extras/OpenCC/data/dictionary/TSCharacters.txt \
+             /tmp/mpv-extras/OpenCC/data/dictionary/TSPhrases.txt \
+             "${CFG_DIR}/ai-sub-dict/"
 
           # Native Win32 helpers (zero extra DLLs, instant startup)
           "${FFBUILD_CROSS_PREFIX}gcc" -O2 -s -Wall -Wextra -mwindows -static-libgcc \
@@ -146,7 +156,11 @@ jobs:
             -finput-charset=UTF-8 zh-cn-extras/mpv-updater-gui.c \
             -o artifact/mpv-updater-gui.exe \
             -lwinhttp -lcomctl32 -lgdi32 -luser32 -lshell32 -ladvapi32
-          ls -lh artifact/mpv-open-dialog.exe artifact/mpv-updater-gui.exe
+          "${FFBUILD_CROSS_PREFIX}gcc" -O2 -s -Wall -Wextra -mwindows -static-libgcc \
+            -finput-charset=UTF-8 zh-cn-extras/mpv-ai-sub.c zh-cn-extras/ai_sub_core.c \
+            -o artifact/mpv-ai-sub.exe \
+            -lwinhttp -lcomctl32 -lgdi32 -luser32 -lshell32 -ladvapi32
+          ls -lh artifact/mpv-open-dialog.exe artifact/mpv-updater-gui.exe artifact/mpv-ai-sub.exe
 
           # Strip unnecessary docs/license files from end-user package
           rm -f artifact/*.md artifact/LICENSE* artifact/README* artifact/COPYING* artifact/Copyright

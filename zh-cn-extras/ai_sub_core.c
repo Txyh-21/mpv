@@ -441,7 +441,57 @@ void sub_doc_free(SubDoc *doc)
     memset(doc, 0, sizeof(*doc));
 }
 
-static bool sub_doc_push(SubDoc *doc, const char *prefix, const char *leading_tags,
+static int64_t parse_timecode_ms(const char *s, size_t max_len)
+{
+    if (!s || max_len == 0)
+        return 0;
+    size_t i = 0;
+    while (i < max_len && (s[i] == ' ' || s[i] == '\t'))
+        i++;
+
+    int64_t nums[3] = {0, 0, 0};
+    int ncount = 0;
+    while (i < max_len && ncount < 3) {
+        if (!isdigit((unsigned char)s[i]))
+            break;
+        int64_t v = 0;
+        while (i < max_len && isdigit((unsigned char)s[i])) {
+            v = v * 10 + (s[i] - '0');
+            i++;
+        }
+        nums[ncount++] = v;
+        if (i < max_len && s[i] == ':')
+            i++;
+        else
+            break;
+    }
+
+    int64_t frac_ms = 0;
+    if (i < max_len && (s[i] == '.' || s[i] == ',')) {
+        i++;
+        int digits = 0;
+        int64_t f = 0;
+        while (i < max_len && isdigit((unsigned char)s[i]) && digits < 3) {
+            f = f * 10 + (s[i] - '0');
+            digits++;
+            i++;
+        }
+        if (digits == 1) frac_ms = f * 100;
+        else if (digits == 2) frac_ms = f * 10; /* ASS centiseconds */
+        else frac_ms = f;
+    }
+
+    if (ncount == 3)
+        return ((nums[0] * 3600 + nums[1] * 60 + nums[2]) * 1000) + frac_ms;
+    if (ncount == 2)
+        return ((nums[0] * 60 + nums[1]) * 1000) + frac_ms;
+    if (ncount == 1)
+        return nums[0] * 1000 + frac_ms;
+    return 0;
+}
+
+static bool sub_doc_push(SubDoc *doc, int64_t start_ms, int64_t end_ms,
+                         const char *prefix, const char *leading_tags,
                          const char *orig_text)
 {
     if (doc->count == doc->cap) {
@@ -454,6 +504,8 @@ static bool sub_doc_push(SubDoc *doc, const char *prefix, const char *leading_ta
     }
     SubEntry *e = &doc->entries[doc->count++];
     e->id = (int)doc->count;
+    e->start_ms = start_ms;
+    e->end_ms = end_ms > start_ms ? end_ms : start_ms;
     e->prefix = xstrdup(prefix ? prefix : "");
     e->leading_tags = leading_tags && leading_tags[0] ? xstrdup(leading_tags) : NULL;
     e->orig_text = xstrdup(orig_text ? orig_text : "");
@@ -564,13 +616,24 @@ static bool parse_ass_doc(const char *text, SubDoc *out)
                 c++;
             }
             if (commas == 9) {
+                int64_t start_ms = 0, end_ms = 0;
+                const char *c1 = (const char *)memchr(p, ',', (size_t)(c - p));
+                if (c1 && c1 + 1 < c) {
+                    const char *c2 = (const char *)memchr(c1 + 1, ',', (size_t)(c - (c1 + 1)));
+                    if (c2) {
+                        start_ms = parse_timecode_ms(c1 + 1, (size_t)(c2 - (c1 + 1)));
+                        const char *c3 = (const char *)memchr(c2 + 1, ',', (size_t)(c - (c2 + 1)));
+                        if (c3)
+                            end_ms = parse_timecode_ms(c2 + 1, (size_t)(c3 - (c2 + 1)));
+                    }
+                }
                 char *prefix = xstrdup_n(p, (size_t)(c - p));
                 char *raw_body = xstrdup_n(c, (size_t)((p + trimmed_len) - c));
                 char *lead = NULL;
                 char *plain = NULL;
                 extract_ass_text(raw_body, &lead, &plain);
                 if (!is_whitespace_only_str(plain)) {
-                    sub_doc_push(out, prefix, lead, plain);
+                    sub_doc_push(out, start_ms, end_ms, prefix, lead, plain);
                 }
                 free(prefix);
                 free(raw_body);
@@ -651,7 +714,13 @@ static bool parse_srt_or_vtt_doc(const char *text, bool is_vtt, SubDoc *out)
 
         if (ts_line && body.len > 0 && !is_whitespace_only_str(body.data)) {
             char *ts = xstrdup_n(ts_line, ts_len);
-            sub_doc_push(out, ts, NULL, body.data);
+            int64_t start_ms = 0, end_ms = 0;
+            const char *arrow = strstr(ts, "-->");
+            if (arrow) {
+                start_ms = parse_timecode_ms(ts, (size_t)(arrow - ts));
+                end_ms = parse_timecode_ms(arrow + 3, strlen(arrow + 3));
+            }
+            sub_doc_push(out, start_ms, end_ms, ts, NULL, body.data);
             free(ts);
         }
         sb_free(&body);
@@ -1341,3 +1410,57 @@ size_t ai_sub_first_missing_index(const SubDoc *doc)
     }
     return doc->count;
 }
+
+size_t ai_sub_find_index_at_time(const SubDoc *doc, int64_t pos_ms)
+{
+    if (!doc || doc->count == 0)
+        return 0;
+    if (pos_ms < 0)
+        pos_ms = 0;
+    for (size_t i = 0; i < doc->count; i++) {
+        if (pos_ms >= doc->entries[i].start_ms && pos_ms <= doc->entries[i].end_ms)
+            return i;
+        if (doc->entries[i].start_ms >= pos_ms)
+            return i;
+    }
+    return doc->count - 1;
+}
+
+static bool ai_contains_icase(const char *haystack, const char *needle)
+{
+    if (!haystack || !needle || !needle[0])
+        return false;
+    size_t nlen = strlen(needle);
+    for (const char *p = haystack; *p; p++) {
+        size_t i = 0;
+        while (i < nlen && p[i] &&
+               tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i])) {
+            i++;
+        }
+        if (i == nlen)
+            return true;
+    }
+    return false;
+}
+
+bool ai_sub_build_test_request_json(const char *model, StrBuf *out_json)
+{
+    if (!out_json)
+        return false;
+    sb_append_str(out_json, "{\"model\":");
+    sb_append_json_escaped(out_json, (model && model[0]) ? model : "gpt-4o-mini");
+    sb_append_str(out_json,
+                  ",\"stream\":false,\"temperature\":0,\"max_tokens\":32,"
+                  "\"messages\":[{\"role\":\"user\",\"content\":\"please answer success\"}]}");
+    return out_json->data != NULL;
+}
+
+bool ai_sub_check_test_reply(const char *reply)
+{
+    if (!reply || !reply[0])
+        return false;
+    if (ai_contains_icase(reply, "failed"))
+        return false;
+    return ai_contains_icase(reply, "success");
+}
+

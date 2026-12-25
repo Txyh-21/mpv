@@ -31,20 +31,20 @@ local platform = detect_platform()
 -- Default options
 local script_opts = {
     monospace_font = "",
-    font_size = 24,
+    font_size = 22,
     border_size = 1.65,
-    background_alpha = 80,
+    background_alpha = 20,
     gap = 0.2,
-    padding = 10,
-    menu_outline_size = 0,
+    padding = 18,
+    menu_outline_size = 1,
     menu_outline_color = "#FFFFFF",
-    corner_radius = 8,
+    corner_radius = 14,
     margin_x = -1,
     margin_y = -1,
     scale_with_window = "auto",
-    focused_color = "#222222",
-    focused_back_color = "#FFFFFF",
-    match_color = "#0088FF",
+    focused_color = "#FFFFFF",
+    focused_back_color = "#4CC2FF",
+    match_color = "#60CDFF",
     exact_match = false,
     case_sensitive = false,
     history_dedup = true,
@@ -113,6 +113,7 @@ local selectable_items
 local selectable_items_lower
 local selectable_item_actions
 local hovered_action_match
+local select_card_bounds
 local matches = {}
 local matches_query = { needle = "" }
 local focused_match = 1
@@ -143,6 +144,13 @@ local function get_property_cached(name, def)
 end
 
 local function get_font()
+    if selectable_items and not searching_history and not has_completions then
+        if platform == "windows" then
+            return "Microsoft YaHei UI"
+        end
+        return
+    end
+
     if not has_completions then
         return
     end
@@ -322,7 +330,9 @@ local function get_scaled_osd_dimensions()
 end
 
 local function get_line_height()
-    if selectable_items then
+    if selectable_items and not searching_history then
+        return math.floor(opts.font_size * 1.62 + 0.5)
+    elseif selectable_items then
         return opts.font_size * (1 + opts.gap)
     end
 
@@ -337,13 +347,13 @@ local function calculate_max_lines()
                select(2, mp.get_property("term-status-msg"):gsub("\\n", ""))
     end
 
-    return math.floor((select(2, get_scaled_osd_dimensions())
+    return math.max(1, math.floor((select(2, get_scaled_osd_dimensions())
                        * (1 - global_margins.t - global_margins.b)
                        - get_margin_y() - (selectable_items and opts.padding * 2 or 0))
                       / get_line_height()
                       -- Subtract 1 for the input line and 0.5 for the empty
                       -- line between the log and the input line.
-                      - 1.5)
+                      - 1.5))
 end
 
 local function calculate_max_item_width()
@@ -362,7 +372,7 @@ local function calculate_max_item_width()
         local action_icon = selectable_item_actions and
                             (selectable_item_actions[i] or selectable_item_actions[tostring(i)])
         if action_icon and action_icon ~= "" then
-            measured = item .. "    " .. action_icon
+            measured = item .. "     " .. action_icon
         end
         local item_width = utils.terminal_display_width(measured)
         if item_width > longest_item_width then
@@ -380,8 +390,10 @@ local function calculate_max_item_width()
                          ass_escape(longest_item)
     local result = width_overlay:update()
     if result.x0 then
-        max_item_width = math.min(result.x1 - result.x0,
-                                  osd_w - get_margin_x() * 2 - opts.padding * 2)
+        local avail = osd_w - get_margin_x() * 2 - opts.padding * 2
+        local measured_w = (result.x1 - result.x0) + (not searching_history and 32 or 0)
+        local min_w = (not searching_history) and math.min(380, avail) or 0
+        max_item_width = math.min(math.max(measured_w, min_w), avail)
     end
 end
 
@@ -753,6 +765,236 @@ local function print_to_terminal()
     osd_msg_active = true
 end
 
+local function render_select_card(ass, osd_w, osd_h, line_height, max_lines)
+    local font = get_font()
+    local font_tag = font and ("\\fn" .. font) or ""
+    local pad_x = math.max(14, opts.padding)
+    local pad_y = math.max(14, opts.padding - 2)
+    local radius = math.max(10, opts.corner_radius)
+    local header_h = math.floor(line_height * 1.15 + 0.5)
+    local divider_gap = 10
+    local has_scrollbar = (#matches > max_lines)
+
+    local visible_rows = math.max(1, math.min(#matches, max_lines))
+    local stable_rows = math.max(1, math.min(#selectable_items, max_lines))
+    local card_w = max_item_width + pad_x * 2
+    local card_h = pad_y + header_h + divider_gap + visible_rows * line_height + pad_y
+    local stable_h = pad_y + header_h + divider_gap + stable_rows * line_height + pad_y
+
+    local center_y = osd_h * (global_margins.t + (1 - global_margins.t - global_margins.b) / 2)
+    local card_x = math.floor((osd_w - card_w) / 2 + 0.5)
+    local card_y = math.max(math.floor(global_margins.t * osd_h + 8),
+                            math.floor(center_y - stable_h / 2 + 0.5))
+
+    local list_top = card_y + pad_y + header_h + divider_gap
+    local pill_margin_x = math.floor(pad_x * 0.5)
+    local pill_x0 = card_x + pill_margin_x
+    local pill_x1 = card_x + card_w - pill_margin_x - (has_scrollbar and 10 or 0)
+    local text_x = pill_x0 + 14
+    local action_btn_w = math.max(36, math.floor(line_height * 1.15))
+    local action_x0 = pill_x1 - action_btn_w
+
+    select_card_bounds = {
+        x0 = card_x,
+        x1 = card_x + card_w,
+        action_x0 = action_x0,
+    }
+
+    local accent_ass = color_option_to_ass(opts.focused_back_color)
+    local back_alpha = string.format("%02x", math.min(255, math.max(0, opts.background_alpha)))
+
+    -- 1. Soft floating drop shadow
+    ass:new_event()
+    ass:an(7)
+    ass:pos(card_x, card_y + 6)
+    ass:append("{\\1c&H000000&\\1a&H96&\\bord0\\blur14\\4a&Hff&}")
+    ass:draw_start()
+    ass:round_rect_cw(-2, -2, card_w + 2, card_h + 2, radius + 2, radius + 2)
+    ass:draw_stop()
+
+    -- 2. Main dark-glass rounded card with subtle crisp border
+    ass:new_event()
+    ass:an(7)
+    ass:pos(card_x, card_y)
+    ass:append("{\\1c&H221C18&\\1a&H" .. back_alpha .. "&\\bord" ..
+               math.max(1, opts.menu_outline_size) .. "\\3c&H" ..
+               color_option_to_ass(opts.menu_outline_color) ..
+               "&\\3a&HD8&\\blur0\\4a&Hff&}")
+    ass:draw_start()
+    ass:round_rect_cw(0, 0, card_w, card_h, radius, radius)
+    ass:draw_stop()
+
+    -- 3. Header title + optional live filter query + counter + divider
+    local header_cy = card_y + pad_y + header_h / 2
+    local clean_title = prompt:gsub("[：:]%s*$", "")
+    local header_clip_x1 = has_scrollbar and (card_x + card_w - pad_x - 72) or (card_x + card_w - pad_x)
+    local header_style = "{\\r" .. font_tag .. "\\fs" .. opts.font_size ..
+                         "\\b1\\bord0\\blur0\\4a&Hff&\\q2\\clip(" ..
+                         (card_x + pad_x) .. ",0," .. header_clip_x1 .. "," .. osd_h .. ")}"
+
+    ass:new_event()
+    ass:an(4)
+    ass:pos(card_x + pad_x + 2, header_cy)
+    if line ~= "" then
+        local before_cur = ass_escape(line:sub(1, cursor - 1))
+        local after_cur = ass_escape(line:sub(cursor))
+        local cheight = opts.font_size * 8
+        local cglyph = "{\\r\\blur0\\3a&H00&\\3c&H" .. accent_ass ..
+                       "&\\xbord0.8\\ybord0\\xshad0\\yshad0\\p4\\pbo24}" ..
+                       "m 0 0 l 1 0 l 1 " .. cheight .. " l 0 " .. cheight .. "{\\p0}"
+        local query_style = "{\\r" .. font_tag .. "\\fs" .. math.max(16, opts.font_size - 2) ..
+                            "\\b0\\1c&HFFCD60&\\bord0\\blur0\\4a&Hff&\\q2\\clip(" ..
+                            (card_x + pad_x) .. ",0," .. header_clip_x1 .. "," .. osd_h .. ")}"
+        ass:append(header_style .. "{\\1c&HFAF6F3&}" .. ass_escape(clean_title) ..
+                   query_style .. "  ·  " .. before_cur .. cglyph .. query_style .. after_cur)
+    else
+        ass:append(header_style .. "{\\1c&HFAF6F3&}" .. ass_escape(clean_title))
+    end
+
+    if has_scrollbar then
+        ass:new_event()
+        ass:an(6)
+        ass:pos(card_x + card_w - pad_x - 2, header_cy)
+        ass:append("{\\r" .. font_tag .. "\\fs" .. math.max(14, opts.font_size - 4) ..
+                   "\\1c&H9E948B&\\bord0\\blur0\\4a&Hff&}" ..
+                   focused_match .. " / " .. #matches)
+    end
+
+    -- Subtle 1px header divider
+    local divider_y = card_y + pad_y + header_h + math.floor(divider_gap / 2)
+    ass:new_event()
+    ass:an(7)
+    ass:pos(card_x, divider_y)
+    ass:append("{\\1c&HFFFFFF&\\1a&HE6&\\bord0\\blur0\\4a&Hff&}")
+    ass:draw_start()
+    ass:rect_cw(pad_x, 0, card_w - pad_x, 1)
+    ass:draw_stop()
+
+    -- 4. Selectable items with modern rounded pill highlights
+    local items = get_matches_to_print()
+    item_positions = {}
+
+    if #items == 0 then
+        ass:new_event()
+        ass:an(5)
+        ass:pos(card_x + card_w / 2, list_top + line_height / 2)
+        ass:append("{\\r" .. font_tag .. "\\fs" .. math.max(16, opts.font_size - 2) ..
+                   "\\1c&H8E857D&\\bord0\\blur0\\4a&Hff&}无匹配项")
+    end
+
+    for i, item in ipairs(items) do
+        local row_top = list_top + (i - 1) * line_height
+        local item_y = row_top + line_height / 2
+        local match_idx = first_match_to_print - 1 + i
+        local orig_idx = matches[match_idx]
+        local is_focused = (match_idx == focused_match)
+        local is_default = (orig_idx == default_item)
+        local pill_y0 = row_top + 2
+        local pill_y1 = row_top + line_height - 2
+        local pill_r = 8
+
+        if is_focused then
+            -- Translucent Fluent accent pill
+            ass:new_event()
+            ass:an(7)
+            ass:pos(0, 0)
+            ass:append("{\\blur0\\bord0\\4a&Hff&\\1c&H" .. accent_ass .. "&\\1a&HD6&}")
+            ass:draw_start()
+            ass:round_rect_cw(pill_x0, pill_y0, pill_x1, pill_y1, pill_r, pill_r)
+            ass:draw_stop()
+
+            -- Crisp left rounded accent indicator bar
+            ass:new_event()
+            ass:an(7)
+            ass:pos(0, 0)
+            ass:append("{\\blur0\\bord0\\4a&Hff&\\1c&H" .. accent_ass .. "&\\1a&H00&}")
+            ass:draw_start()
+            ass:round_rect_cw(pill_x0 + 3, pill_y0 + 7, pill_x0 + 6, pill_y1 - 7, 1.5, 1.5)
+            ass:draw_stop()
+        elseif is_default then
+            -- Gentle highlight for currently active track when hovering elsewhere
+            ass:new_event()
+            ass:an(7)
+            ass:pos(0, 0)
+            ass:append("{\\blur0\\bord0\\4a&Hff&\\1c&HFFFFFF&\\1a&HF0&}")
+            ass:draw_start()
+            ass:round_rect_cw(pill_x0, pill_y0, pill_x1, pill_y1, pill_r, pill_r)
+            ass:draw_stop()
+        end
+
+        local action_icon = selectable_item_actions and
+                            (selectable_item_actions[orig_idx] or selectable_item_actions[tostring(orig_idx)])
+        local text_clip_x1 = (action_icon and action_icon ~= "")
+                             and (action_x0 - 6)
+                             or (pill_x1 - 10)
+        local row_style = "{\\r" .. font_tag .. "\\fs" .. opts.font_size ..
+                          "\\1c&HECE3DC&\\bord0\\blur0\\4a&Hff&\\fsp0\\q2\\clip(" ..
+                          text_x .. ",0," .. text_clip_x1 .. "," .. osd_h .. ")}"
+
+        ass:new_event()
+        ass:an(4)
+        ass:pos(text_x - horizontal_offset, item_y)
+        ass:append(row_style .. item)
+
+        if action_icon and action_icon ~= "" then
+            local btn_cx = action_x0 + action_btn_w / 2
+            local action_color
+            if match_idx == hovered_action_match then
+                -- Rounded hover pill behind gear icon
+                local bw = 15
+                local bh = math.min(13, math.floor((line_height - 8) / 2))
+                ass:new_event()
+                ass:an(7)
+                ass:pos(0, 0)
+                ass:append("{\\blur0\\bord0\\4a&Hff&\\1c&H" .. accent_ass .. "&\\1a&HC4&}")
+                ass:draw_start()
+                ass:round_rect_cw(btn_cx - bw, item_y - bh, btn_cx + bw, item_y + bh, 7, 7)
+                ass:draw_stop()
+                action_color = "{\\1c&HFFCD60&}"
+            elseif is_focused then
+                action_color = "{\\1c&HF4ECE5&}"
+            else
+                action_color = "{\\1c&H9E948B&}"
+            end
+            ass:new_event()
+            ass:an(5)
+            ass:pos(btn_cx, item_y)
+            ass:append("{\\r" .. font_tag ..
+                       "\\fs" .. math.floor(opts.font_size * 1.05 + 0.5) ..
+                       "\\bord0\\blur0\\4a&Hff&}" ..
+                       action_color .. ass_escape(action_icon))
+        end
+
+        item_positions[#item_positions + 1] = { row_top, row_top + line_height }
+    end
+
+    -- 5. Sleek thin rounded scrollbar
+    if has_scrollbar then
+        local start_percentage = (first_match_to_print - 1) / #matches
+        local end_percentage = (first_match_to_print - 1 + max_lines) / #matches
+        if end_percentage - start_percentage < 0.08 then
+            local diff = 0.08 - (end_percentage - start_percentage)
+            start_percentage = start_percentage * (1 - diff)
+            end_percentage = end_percentage + diff * (1 - end_percentage)
+        end
+
+        local max_height = max_lines * line_height - 8
+        local bar_y = list_top + 4 + start_percentage * max_height
+        local bar_h = math.max(16, max_height * (end_percentage - start_percentage))
+        local bar_x = card_x + card_w - 9
+
+        ass:new_event()
+        ass:an(7)
+        ass:pos(bar_x, bar_y)
+        ass:append("{\\1c&HFFFFFF&\\1a&H9E&\\bord0\\blur0\\4a&Hff&}")
+        ass:draw_start()
+        ass:round_rect_cw(0, 0, 4, bar_h, 2, 2)
+        ass:draw_stop()
+    end
+
+    update_overlay(ass.text, osd_w, osd_h, 2000)
+end
+
 render = function()
     pending_update = false
 
@@ -769,6 +1011,7 @@ render = function()
 
     -- Clear the OSD after closing the console
     if not open then
+        select_card_bounds = nil
         update_overlay("", 0, 0, 0)
         return
     end
@@ -778,22 +1021,18 @@ render = function()
     local line_height = get_line_height()
     local max_lines = calculate_max_lines()
 
-    local x, y, alignment, clipping_coordinates
     if selectable_items and not searching_history then
-        x = (osd_w - max_item_width) / 2
-        y = osd_h *
-            (global_margins.t + (1 - global_margins.t - global_margins.b) / 2) -
-            (math.min(#selectable_items, max_lines) + 1.5) * line_height / 2
-        alignment = 7
-        clipping_coordinates = x .. ",0," .. x + max_item_width .. "," .. osd_h
-    else
-        x = get_margin_x()
-        y = osd_h * (1 - global_margins.b) - get_margin_y()
-        alignment = 1
-        -- Avoid drawing below topbar OSC when there are wrapped lines.
-        local coordinate_top = math.floor(global_margins.t * osd_h + 0.5)
-        clipping_coordinates = "0," .. coordinate_top .. "," .. osd_w .. "," .. osd_h
+        render_select_card(ass, osd_w, osd_h, line_height, max_lines)
+        return
     end
+
+    select_card_bounds = nil
+    local x = get_margin_x()
+    local y = osd_h * (1 - global_margins.b) - get_margin_y()
+    local alignment = 1
+    -- Avoid drawing below topbar OSC when there are wrapped lines.
+    local coordinate_top = math.floor(global_margins.t * osd_h + 0.5)
+    local clipping_coordinates = "0," .. coordinate_top .. "," .. osd_w .. "," .. osd_h
 
     local font = get_font()
     -- Use the same blur value as the rest of the OSD. 288 is the OSD's
@@ -1326,15 +1565,21 @@ local function determine_hovered_item()
     local mouse_pos = mp.get_property_native("mouse-pos")
     local mouse_x = mouse_pos.x / scale
     local mouse_y = mouse_pos.y / scale
-    local item_x0 = (searching_history and get_margin_x() or (osd_w - max_item_width) / 2)
-                    - opts.padding
-
-    if mouse_x < item_x0 or mouse_x > item_x0 + max_item_width + opts.padding * 2 then
-        return nil, false
+    local item_x0, item_x1, action_x0
+    if select_card_bounds and not searching_history then
+        item_x0 = select_card_bounds.x0
+        item_x1 = select_card_bounds.x1
+        action_x0 = select_card_bounds.action_x0
+    else
+        item_x0 = (searching_history and get_margin_x() or (osd_w - max_item_width) / 2)
+                  - opts.padding
+        item_x1 = item_x0 + max_item_width + opts.padding * 2
+        action_x0 = item_x0 + opts.padding + max_item_width - get_line_height() * 1.6
     end
 
-    local line_height = get_line_height()
-    local action_x0 = item_x0 + opts.padding + max_item_width - line_height * 1.6
+    if mouse_x < item_x0 or mouse_x > item_x1 then
+        return nil, false
+    end
 
     for i, positions in ipairs(item_positions) do
         if mouse_y >= positions[1] and mouse_y <= positions[2] then

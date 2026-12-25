@@ -177,14 +177,59 @@ local function format_track(track)
         ):sub(1, -2) .. ")" .. format_flags(track)
 end
 
+local function norm_sub_path(p)
+    return (p or ""):gsub("/", "\\"):lower()
+end
+
+local function is_ai_sub_track(track, active_sid, active_path, cache_dir)
+    if not track or track.type ~= "sub" then
+        return false
+    end
+    if type(active_sid) == "number" and active_sid > 0 and track.id == active_sid then
+        return true
+    end
+    if track.external and track["external-filename"] then
+        local ep = norm_sub_path(track["external-filename"])
+        if type(active_path) == "string" and active_path ~= "" and ep == norm_sub_path(active_path) then
+            return true
+        end
+        if type(cache_dir) == "string" and cache_dir ~= "" then
+            local nc = norm_sub_path(cache_dir)
+            if ep:sub(1, #nc) == nc then
+                return true
+            end
+        end
+    end
+    local title = track.title or ""
+    if title == "AI 预览字幕" or title:sub(1, #"AI 译文") == "AI 译文" or
+       title:sub(1, #"简繁转换 (") == "简繁转换 (" then
+        return true
+    end
+    return false
+end
+
+local function get_ai_sub_meta()
+    local active_sid = mp.get_property_native("user-data/ai-sub/active-sid")
+    local active_path = mp.get_property_native("user-data/ai-sub/active-path")
+    local cache_dir = mp.get_property_native("user-data/ai-sub/cache-dir")
+    return tonumber(active_sid) or 0,
+           type(active_path) == "string" and active_path or "",
+           type(cache_dir) == "string" and cache_dir or ""
+end
+
 mp.add_key_binding(nil, "select-track", function (t)
     if t.event == "up" or t.event == "repeat" then return end
     local keep_open = t.arg == "keep-open"
     local function open(default_item)
+        local track_objs = {}
         local tracks = {}
+        local active_sid, active_path, cache_dir = get_ai_sub_meta()
 
-        for i, track in ipairs(mp.get_property_native("track-list")) do
-            tracks[i] = format_track_type(track) .. format_track(track)
+        for _, track in ipairs(mp.get_property_native("track-list")) do
+            if not is_ai_sub_track(track, active_sid, active_path, cache_dir) then
+                track_objs[#track_objs + 1] = track
+                tracks[#tracks + 1] = format_track_type(track) .. format_track(track)
+            end
         end
 
         if #tracks == 0 then
@@ -198,7 +243,7 @@ mp.add_key_binding(nil, "select-track", function (t)
             default_item = default_item,
             keep_open = keep_open,
             submit = function (id)
-                local track = mp.get_property_native("track-list/" .. id - 1)
+                local track = track_objs[id]
                 if track then
                     mp.set_property(track.type, track.selected and "no" or track.id)
                 end
@@ -216,9 +261,11 @@ local function select_track(property, type, prompt, warning, keep_open)
         local tracks = {}
         local items = {}
         local track_id = mp.get_property_native(property)
+        local active_sid, active_path, cache_dir = get_ai_sub_meta()
 
         for _, track in ipairs(mp.get_property_native("track-list")) do
-            if track.type == type then
+            if track.type == type and
+               not is_ai_sub_track(track, active_sid, active_path, cache_dir) then
                 tracks[#tracks + 1] = track
                 items[#items + 1] = format_track(track)
 
@@ -256,20 +303,27 @@ mp.add_key_binding(nil, "select-sid", function (t)
         local tracks = {}
         local items = {}
         local track_id = mp.get_property_native("sid")
+        local active_sid, active_path, cache_dir = get_ai_sub_meta()
+        local ai_selected = (type(track_id) == "number" and active_sid > 0 and track_id == active_sid)
 
         local busy = mp.get_property_bool("user-data/ai-sub/busy", false)
         local status = mp.get_property_native("user-data/ai-sub/status")
         if type(status) ~= "string" then
             status = ""
         end
-        local ai_label = "AI 字幕翻译"
+        local ai_bullet = ai_selected and "● " or "○ "
+        local ai_label = ai_bullet .. "AI 字幕翻译"
         if busy then
-            ai_label = status ~= "" and ("AI 字幕翻译（" .. status .. "）") or "AI 字幕翻译（翻译中...）"
+            ai_label = ai_bullet .. (status ~= "" and ("AI 字幕翻译（" .. status .. "）") or "AI 字幕翻译（翻译中...）")
         end
         items[1] = ai_label
+        if not default_item and ai_selected then
+            default_item = 1
+        end
 
         for _, track in ipairs(mp.get_property_native("track-list")) do
-            if track.type == "sub" then
+            if track.type == "sub" and
+               not is_ai_sub_track(track, active_sid, active_path, cache_dir) then
                 tracks[#tracks + 1] = track
                 items[#items + 1] = format_track(track)
 
@@ -1152,7 +1206,10 @@ end
 
 local function tracks(property, track_type)
     local items = {}
-    local track_list = get("track-list")
+    local track_list = get("track-list") or {}
+    local active_sid = tonumber(get("user-data/ai-sub/active-sid", 0)) or 0
+    local active_path = get("user-data/ai-sub/active-path", "")
+    local cache_dir = get("user-data/ai-sub/cache-dir", "")
     local last_type
 
     local positions = {video = 0, audio = 1, sub = 2}
@@ -1164,9 +1221,39 @@ local function tracks(property, track_type)
         return i.id < j.id
     end)
 
+    local has_sub_tracks = false
+    if property == "sub" and track_type == "sub" then
+        local cur_sid = get("sid")
+        local busy = get("user-data/ai-sub/busy", false)
+        local status = get("user-data/ai-sub/status", "")
+        if type(status) ~= "string" then
+            status = ""
+        end
+        local ai_title = "AI 字幕翻译"
+        if busy then
+            ai_title = status ~= "" and ("AI 字幕翻译（" .. status .. "）") or "AI 字幕翻译（翻译中...）"
+        end
+        local ai_item = {
+            title = ai_title,
+            cmd = "script-message ai-sub/translate",
+        }
+        if type(cur_sid) == "number" and active_sid > 0 and cur_sid == active_sid then
+            ai_item.state = {"checked"}
+        end
+        items[#items + 1] = ai_item
+        items[#items + 1] = {
+            title = "AI 字幕翻译设置...",
+            cmd = "script-message ai-sub/settings",
+        }
+    end
+
     for _, track in ipairs(track_list) do
-        if not track_type or track.type == track_type then
-            if last_type and track.type ~= last_type then
+        if (not track_type or track.type == track_type) and
+           not is_ai_sub_track(track, active_sid, active_path, cache_dir) then
+            if property == "sub" and track_type == "sub" and not has_sub_tracks then
+                items[#items + 1] = { type = "separator" }
+                has_sub_tracks = true
+            elseif last_type and track.type ~= last_type then
                 items[#items + 1] = { type = "separator" }
             end
             last_type = track.type

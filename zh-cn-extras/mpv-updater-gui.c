@@ -9,7 +9,7 @@
  *
  * Modes:
  *   GUI (default):
- *     mpv-updater-gui.exe [--install-dir <dir>] [--repo <owner/repo>] [--mpv-pid <pid>]
+ *     mpv-updater-gui.exe [--install-dir <dir>] [--repo <owner/repo>] [--mpv-pid <pid>] [--owner-hwnd <hwnd>]
  *   Headless check (for updater.lua silent startup check):
  *     mpv-updater-gui.exe --check [--install-dir <dir>] [--repo <owner/repo>]
  *       Outputs UTF-8 single line to stdout:
@@ -147,6 +147,7 @@ static WCHAR g_repo[256] = DEFAULT_REPO;
 static DWORD g_mpv_pid = 0;
 static UpdaterConfig g_cfg;
 
+static HWND g_owner_hwnd = NULL;
 static HWND g_hwnd = NULL;
 static HWND g_lbl_ver = NULL;
 static HWND g_chk_proxy = NULL;
@@ -1288,17 +1289,41 @@ static void layout_controls(HWND hwnd, BOOL center_on_monitor) {
     int wh = wr.bottom - wr.top;
 
     if (center_on_monitor) {
-        POINT pt = { 0, 0 };
-        GetCursorPos(&pt);
-        HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        RECT owner_rc;
+        BOOL has_owner_rc = (g_owner_hwnd && IsWindow(g_owner_hwnd) &&
+                             !IsIconic(g_owner_hwnd) &&
+                             GetWindowRect(g_owner_hwnd, &owner_rc));
+        HMONITOR mon = NULL;
+        if (has_owner_rc) {
+            mon = MonitorFromRect(&owner_rc, MONITOR_DEFAULTTONEAREST);
+        } else {
+            POINT pt = { 0, 0 };
+            GetCursorPos(&pt);
+            mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        }
+
         MONITORINFO mi;
         mi.cbSize = sizeof(mi);
         if (GetMonitorInfoW(mon, &mi)) {
-            int x = mi.rcWork.left + (mi.rcWork.right - mi.rcWork.left - ww) / 2;
-            int y = mi.rcWork.top + (mi.rcWork.bottom - mi.rcWork.top - wh) / 2;
-            SetWindowPos(hwnd, HWND_TOPMOST, x, y, ww, wh, SWP_NOACTIVATE);
+            int x, y;
+            if (has_owner_rc) {
+                x = owner_rc.left + ((owner_rc.right - owner_rc.left) - ww) / 2;
+                y = owner_rc.top + ((owner_rc.bottom - owner_rc.top) - wh) / 2;
+            } else {
+                x = mi.rcWork.left + ((mi.rcWork.right - mi.rcWork.left) - ww) / 2;
+                y = mi.rcWork.top + ((mi.rcWork.bottom - mi.rcWork.top) - wh) / 2;
+            }
+            if (x + ww > mi.rcWork.right)
+                x = mi.rcWork.right - ww;
+            if (x < mi.rcWork.left)
+                x = mi.rcWork.left;
+            if (y + wh > mi.rcWork.bottom)
+                y = mi.rcWork.bottom - wh;
+            if (y < mi.rcWork.top)
+                y = mi.rcWork.top;
+            SetWindowPos(hwnd, NULL, x, y, ww, wh, SWP_NOZORDER | SWP_NOACTIVATE);
         } else {
-            SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, ww, wh, SWP_NOMOVE | SWP_NOACTIVATE);
+            SetWindowPos(hwnd, NULL, 0, 0, ww, wh, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
         }
     }
 
@@ -1585,6 +1610,13 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrevInst, LPSTR lpCmdLine, int nC
                 trim_wide(g_repo);
             } else if (_wcsicmp(argv[i], L"--mpv-pid") == 0 && i + 1 < argc) {
                 g_mpv_pid = (DWORD)_wtol(argv[++i]);
+            } else if (_wcsicmp(argv[i], L"--owner-hwnd") == 0 && i + 1 < argc) {
+                unsigned long long val = _wcstoui64(argv[++i], NULL, 10);
+                if (val != 0) {
+                    HWND candidate = (HWND)(uintptr_t)val;
+                    if (IsWindow(candidate))
+                        g_owner_hwnd = candidate;
+                }
             } else if (_wcsicmp(argv[i], L"--check") == 0) {
                 check_only = TRUE;
             } else if (_wcsicmp(argv[i], L"--use-proxy") == 0) {
@@ -1660,8 +1692,11 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrevInst, LPSTR lpCmdLine, int nC
     if (!RegisterClassExW(&wc))
         return 1;
 
+    HWND owner = (g_owner_hwnd && IsWindow(g_owner_hwnd)) ? g_owner_hwnd : NULL;
+    g_owner_hwnd = owner;
+
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
-    DWORD exstyle = WS_EX_TOPMOST | WS_EX_DLGMODALFRAME;
+    DWORD exstyle = owner ? 0 : WS_EX_TOOLWINDOW;
 
     g_hwnd = CreateWindowExW(exstyle,
                              L"MpvUpdaterGuiClass",
@@ -1669,7 +1704,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrevInst, LPSTR lpCmdLine, int nC
                              style,
                              CW_USEDEFAULT, CW_USEDEFAULT,
                              360, 180,
-                             NULL, NULL, hInst, NULL);
+                             owner, NULL, hInst, NULL);
     if (!g_hwnd)
         return 1;
 

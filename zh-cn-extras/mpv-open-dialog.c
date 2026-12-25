@@ -2,8 +2,8 @@
  * mpv-open-dialog.c - Lightweight native Win32 file/folder picker for mpv
  *
  * Usage:
- *   mpv-open-dialog.exe files  [initial_dir]
- *   mpv-open-dialog.exe folder [initial_dir]
+ *   mpv-open-dialog.exe files  [initial_dir] [--owner-hwnd <hwnd>]
+ *   mpv-open-dialog.exe folder [initial_dir] [--owner-hwnd <hwnd>]
  *
  * Prints selected path(s) encoded as UTF-8, one per line, to stdout.
  * Exits 0 on selection or user cancel; exits non-zero on error.
@@ -36,6 +36,7 @@
 #include <shlobj.h>
 #include <commdlg.h>
 #include <shellapi.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <wchar.h>
 
@@ -478,7 +479,10 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
     wchar_t *init_dir = NULL;
     HRESULT com_hr;
     int com_init;
+    HWND external_owner = NULL;
+    HWND own_dummy = NULL;
     HWND owner = NULL;
+    int i;
     int rc;
 
     (void)hPrevInstance;
@@ -503,15 +507,29 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
         return 2;
     }
 
-    if (argc >= 3 && argv[2][0] != L'\0') {
-        init_dir = normalize_existing_dir(argv[2]);
+    for (i = 2; i < argc; i++) {
+        if (ascii_ieq_w(argv[i], L"--owner-hwnd") && i + 1 < argc) {
+            unsigned long long val = _wcstoui64(argv[++i], NULL, 10);
+            if (val != 0) {
+                HWND candidate = (HWND)(uintptr_t)val;
+                if (IsWindow(candidate))
+                    external_owner = candidate;
+            }
+        } else if (!init_dir && argv[i][0] != L'\0') {
+            init_dir = normalize_existing_dir(argv[i]);
+        }
     }
     LocalFree(argv);
 
     com_hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     com_init = SUCCEEDED(com_hr);
 
-    owner = create_owner_window(hInstance);
+    if (external_owner && IsWindow(external_owner)) {
+        owner = external_owner;
+    } else {
+        own_dummy = create_owner_window(hInstance);
+        owner = own_dummy;
+    }
 
     rc = com_init ? open_dialog_modern(owner, pick_folder, init_dir) : -1;
     if (rc < 0) {
@@ -520,8 +538,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
             : open_files_fallback(owner, init_dir);
     }
 
-    if (owner)
-        DestroyWindow(owner);
+    if (own_dummy)
+        DestroyWindow(own_dummy);
     if (com_init)
         CoUninitialize();
     free(init_dir);

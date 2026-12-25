@@ -173,6 +173,11 @@ local function open_native_dialog(helper, mode, init_dir, on_lines)
     if init_dir ~= "" then
         args[#args + 1] = init_dir
     end
+    local wid = mp.get_property_number("window-id")
+    if wid and wid > 0 then
+        args[#args + 1] = "--owner-hwnd"
+        args[#args + 1] = string.format("%.0f", wid)
+    end
     run_dialog_subprocess(args, on_lines)
 end
 

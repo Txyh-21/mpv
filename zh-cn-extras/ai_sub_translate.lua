@@ -652,18 +652,25 @@ open_settings = function()
         tf:close()
     end
 
+    local args = {
+        paths.helper_exe,
+        "--gui",
+        "--config", paths.config_path,
+        "--tracks", tracks_file,
+    }
+    local wid = mp.get_property_number("window-id")
+    if wid and wid > 0 then
+        args[#args + 1] = "--owner-hwnd"
+        args[#args + 1] = string.format("%.0f", wid)
+    end
+
     state.gui_open = true
     mp.command_native_async({
         name = "subprocess",
         playback_only = false,
         capture_stdout = true,
         capture_stderr = true,
-        args = {
-            paths.helper_exe,
-            "--gui",
-            "--config", paths.config_path,
-            "--tracks", tracks_file,
-        },
+        args = args,
     }, function(success, res, err)
         state.gui_open = false
         os.remove(tracks_file)

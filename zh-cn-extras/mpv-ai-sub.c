@@ -4,7 +4,7 @@
  *
  * Modes:
  *   1. Settings GUI:
- *      mpv-ai-sub.exe --gui --config <ai_sub.json> [--tracks <tracks.json>]
+ *      mpv-ai-sub.exe --gui --config <ai_sub.json> [--tracks <tracks.json>] [--owner-hwnd <hwnd>]
  *        Exit 10 + stdout "TRANSLATE\t<sid>\n" -> user clicked "保存并翻译"
  *        Exit 0                               -> user clicked "保存"
  *        Exit 2                               -> user clicked "关闭" / cancelled
@@ -1066,11 +1066,14 @@ static LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
-static int run_gui_mode(const WCHAR *config_w, const WCHAR *tracks_w)
+static int run_gui_mode(const WCHAR *config_w, const WCHAR *tracks_w, HWND owner_hwnd)
 {
     enable_high_dpi();
     INITCOMMONCONTROLSEX icc = { sizeof(icc), ICC_STANDARD_CLASSES };
     InitCommonControlsEx(&icc);
+
+    if (owner_hwnd && !IsWindow(owner_hwnd))
+        owner_hwnd = NULL;
 
     wcsncpy(g_config_path_w, config_w, (sizeof(g_config_path_w) / sizeof(g_config_path_w[0])) - 1);
     char *cfg_u8 = wide_to_utf8(config_w);
@@ -1092,20 +1095,45 @@ static int run_gui_mode(const WCHAR *config_w, const WCHAR *tracks_w)
     wc.lpszClassName = L"MpvAiSubSettingsWnd";
     RegisterClassExW(&wc);
 
-    g_dpi = query_window_dpi(NULL);
+    g_dpi = query_window_dpi(owner_hwnd);
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
+    DWORD ex_style = owner_hwnd ? 0 : WS_EX_TOOLWINDOW;
     RECT rc = { 0, 0, dpi_scale(544), dpi_scale(506) };
-    AdjustWindowRectEx(&rc, style, FALSE, 0);
+    AdjustWindowRectEx(&rc, style, FALSE, ex_style);
     int win_w = rc.right - rc.left;
     int win_h = rc.bottom - rc.top;
-    int scr_w = GetSystemMetrics(SM_CXSCREEN);
-    int scr_h = GetSystemMetrics(SM_CYSCREEN);
-    int x = (scr_w - win_w) / 2;
-    int y = (scr_h - win_h) / 2;
 
-    g_hwnd = CreateWindowExW(0, wc.lpszClassName, L"AI 字幕翻译设置",
+    int x = 0;
+    int y = 0;
+    RECT owner_rc;
+    if (owner_hwnd && GetWindowRect(owner_hwnd, &owner_rc)) {
+        x = owner_rc.left + ((owner_rc.right - owner_rc.left) - win_w) / 2;
+        y = owner_rc.top + ((owner_rc.bottom - owner_rc.top) - win_h) / 2;
+
+        HMONITOR hmon = MonitorFromWindow(owner_hwnd, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi = {0};
+        mi.cbSize = sizeof(mi);
+        if (hmon && GetMonitorInfoW(hmon, &mi)) {
+            RECT work = mi.rcWork;
+            if (x + win_w > work.right)
+                x = work.right - win_w;
+            if (y + win_h > work.bottom)
+                y = work.bottom - win_h;
+            if (x < work.left)
+                x = work.left;
+            if (y < work.top)
+                y = work.top;
+        }
+    } else {
+        int scr_w = GetSystemMetrics(SM_CXSCREEN);
+        int scr_h = GetSystemMetrics(SM_CYSCREEN);
+        x = (scr_w - win_w) / 2;
+        y = (scr_h - win_h) / 2;
+    }
+
+    g_hwnd = CreateWindowExW(ex_style, wc.lpszClassName, L"AI 字幕翻译设置",
                              style, x, y, win_w, win_h,
-                             NULL, NULL, GetModuleHandleW(NULL), NULL);
+                             owner_hwnd, NULL, GetModuleHandleW(NULL), NULL);
     if (!g_hwnd)
         return 1;
 
@@ -2020,6 +2048,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmdLine, int nCmdSh
     const WCHAR *dict_dir_w = NULL;
     const WCHAR *cache_w = NULL;
     const WCHAR *progress_file_w = NULL;
+    HWND owner_hwnd = NULL;
 
     for (int i = 1; i < argc; i++) {
         if (wcscmp(argv[i], L"--gui") == 0) {
@@ -2030,6 +2059,8 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmdLine, int nCmdSh
             config_w = argv[++i];
         } else if (wcscmp(argv[i], L"--tracks") == 0 && i + 1 < argc) {
             tracks_w = argv[++i];
+        } else if (wcscmp(argv[i], L"--owner-hwnd") == 0 && i + 1 < argc) {
+            owner_hwnd = (HWND)(uintptr_t)_wcstoui64(argv[++i], NULL, 10);
         } else if (wcscmp(argv[i], L"--input") == 0 && i + 1 < argc) {
             input_w = argv[++i];
         } else if (wcscmp(argv[i], L"--output") == 0 && i + 1 < argc) {
@@ -2056,9 +2087,12 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmdLine, int nCmdSh
         }
     }
 
+    if (owner_hwnd && !IsWindow(owner_hwnd))
+        owner_hwnd = NULL;
+
     int rc = 1;
     if (mode_gui && config_w) {
-        rc = run_gui_mode(config_w, tracks_w);
+        rc = run_gui_mode(config_w, tracks_w, owner_hwnd);
     } else if (mode_translate && config_w && input_w && output_w) {
         rc = run_translate_mode(config_w, input_w, output_w, title_w, dict_dir_w,
                                 window_mode, window_ms, window_before, window_after,

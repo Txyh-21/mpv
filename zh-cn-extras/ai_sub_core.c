@@ -1450,7 +1450,7 @@ bool ai_sub_build_test_request_json(const char *model, StrBuf *out_json)
     sb_append_str(out_json, "{\"model\":");
     sb_append_json_escaped(out_json, (model && model[0]) ? model : "gpt-4o-mini");
     sb_append_str(out_json,
-                  ",\"stream\":false,\"temperature\":0,\"max_tokens\":32,"
+                  ",\"stream\":false,"
                   "\"messages\":[{\"role\":\"user\",\"content\":\"please answer success\"}]}");
     return out_json->data != NULL;
 }

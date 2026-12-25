@@ -1,6 +1,8 @@
 -- ai_sub_translate.lua — AI 字幕翻译与本地简繁转换协调脚本 (Txyh-21/mpv)
--- 支持长视频双阶段翻译：先极速翻译当前播放位置前后 5 句快速上屏，后台同时运行整篇完整上下文翻译；
--- 完整字幕加载完成后自动无缝切换并停止局部预览翻译。
+-- 支持长视频无断档翻译：
+--   1. 首屏极速加载 [当前-5, 当前+15] 句，提前 25 秒自动预取下一段 20 句（带前 5 句已译上下文）
+--   2. 后台整篇完整上下文翻译通过 SSE 边收边刷盘，追上播放进度后自动无缝接管并停止局部预取
+--   3. 用户拖动进度条跳到未翻译区时自动插队预取，整篇完成后自动切至最终完整字幕
 
 local mp = require("mp")
 local utils = require("mp.utils")
@@ -28,6 +30,8 @@ local LANG_TAGS = {
     ["俄语"] = "ru",
 }
 
+local PREFETCH_MARGIN_MS = 25000 -- 前方剩余缓冲不足 25 秒时提前预取下一段
+
 local state = {
     job_id = 0,
     busy = false,
@@ -36,12 +40,16 @@ local state = {
     preview_busy = false,
     preview_disabled = false,
     preview_sid = nil,
+    full_sid = nil,
     preview_output = nil,
     preview_cache = nil,
+    progress_file = nil,
     cov_start_ms = nil,
     cov_end_ms = nil,
+    full_cov_end_ms = -1,
+    full_flushed_done = 0,
     active_job = nil,
-    preview_timer = nil,
+    monitor_timer = nil,
     need_config_prompted = false,
 }
 
@@ -59,14 +67,14 @@ local function show_osd(text, duration)
     mp.osd_message(text, duration or 4)
 end
 
-local function stop_preview_timer()
-    if state.preview_timer then
-        state.preview_timer:kill()
-        state.preview_timer = nil
+local function stop_monitor_timer()
+    if state.monitor_timer then
+        state.monitor_timer:kill()
+        state.monitor_timer = nil
     end
 end
 
-local function cleanup_preview_files()
+local function cleanup_temp_files()
     if state.preview_output then
         os.remove(state.preview_output)
         state.preview_output = nil
@@ -74,6 +82,10 @@ local function cleanup_preview_files()
     if state.preview_cache then
         os.remove(state.preview_cache)
         state.preview_cache = nil
+    end
+    if state.progress_file then
+        os.remove(state.progress_file)
+        state.progress_file = nil
     end
 end
 
@@ -262,9 +274,29 @@ local function compute_output_path(paths, cfg, source_ext, track_id)
     return utils.join_path(paths.cache_dir, string.format("%s_%s.%s%s%s", stem, h, tag, mode_suffix, ext))
 end
 
+local function read_full_progress(path)
+    if not path then
+        return nil
+    end
+    local f = io.open(path, "rb")
+    if not f then
+        return nil
+    end
+    local line = f:read("*l")
+    f:close()
+    if not line then
+        return nil
+    end
+    local done, total, end_ms = line:match("^(%d+)\t(%d+)\t(%-?%d+)$")
+    if done then
+        return tonumber(done), tonumber(total), tonumber(end_ms)
+    end
+    return nil
+end
+
 local open_settings -- forward declaration
 
-local function run_preview_window(job, pos_ms)
+local function run_preview_window(job, anchor_ms, before_n, after_n)
     if not job or job.id ~= state.job_id then
         return
     end
@@ -273,7 +305,7 @@ local function run_preview_window(job, pos_ms)
     end
 
     state.preview_busy = true
-    local target_ms = math.max(0, math.floor(pos_ms or 0))
+    local target_ms = math.max(0, math.floor(anchor_ms or 0))
 
     mp.command_native_async({
         name = "subprocess",
@@ -289,7 +321,8 @@ local function run_preview_window(job, pos_ms)
             "--title", job.video_title,
             "--dict-dir", job.paths.dict_dir,
             "--window-ms", tostring(target_ms),
-            "--window-radius", "5",
+            "--window-before", tostring(before_n or 5),
+            "--window-after", tostring(after_n or 15),
             "--cache", job.preview_cache,
         },
     }, function(success, res, _)
@@ -308,7 +341,6 @@ local function run_preview_window(job, pos_ms)
         end
         if stdout:find("LOCAL_FAST", 1, true) or stdout:find("SKIP_SHORT", 1, true) then
             state.preview_disabled = true
-            stop_preview_timer()
             return
         end
 
@@ -317,12 +349,18 @@ local function run_preview_window(job, pos_ms)
             if ppath then
                 state.cov_start_ms = tonumber(s_ms)
                 state.cov_end_ms = tonumber(e_ms)
+                -- Only switch to preview track if full stream hasn't already covered current pos
+                local pos_ms = math.floor((mp.get_property_number("time-pos") or 0) * 1000)
+                if state.full_sid and state.full_cov_end_ms >= pos_ms + 5000 then
+                    return
+                end
                 if not state.preview_sid then
                     mp.commandv("sub-add", ppath, "select")
                     state.preview_sid = mp.get_property_number("sid")
-                    show_osd("已加载当前片段预览，后台正在翻译完整字幕...", 4)
+                    show_osd("已加载预览字幕，后台正在流式翻译完整字幕...", 3.5)
                 else
                     mp.commandv("sub-reload", tostring(state.preview_sid))
+                    mp.set_property_number("sid", state.preview_sid)
                 end
                 return
             end
@@ -330,22 +368,64 @@ local function run_preview_window(job, pos_ms)
     end)
 end
 
-local function check_preview_window()
-    if not state.busy or state.full_done or state.preview_disabled or state.preview_busy then
+local function monitor_translation()
+    if not state.busy or state.full_done then
         return
     end
     local job = state.active_job
     if not job or job.id ~= state.job_id then
         return
     end
+
     local pos = mp.get_property_number("time-pos")
+    local pos_ms = pos and math.floor(pos * 1000) or 0
+
+    -- 1. Check live SSE streaming progress from Full Worker
+    local done_n, total_n, full_end_ms = read_full_progress(job.progress_file)
+    if done_n and total_n and full_end_ms then
+        set_busy(true, string.format("翻译中 %d/%d", done_n, total_n))
+        local grew = done_n > state.full_flushed_done
+        state.full_flushed_done = done_n
+        state.full_cov_end_ms = full_end_ms
+
+        -- Full stream covers current playback position with >= 5s cushion: seamlessly take over!
+        if pos_ms <= full_end_ms - 5000 then
+            if not state.full_sid then
+                local prev_sid = state.preview_sid
+                state.preview_sid = nil
+                mp.commandv("sub-add", job.output_sub, "select")
+                state.full_sid = mp.get_property_number("sid")
+                if prev_sid then
+                    mp.commandv("sub-remove", tostring(prev_sid))
+                end
+            elseif grew then
+                mp.commandv("sub-reload", tostring(state.full_sid))
+                if mp.get_property_number("sid") ~= state.full_sid then
+                    mp.set_property_number("sid", state.full_sid)
+                end
+            end
+            -- Full stream is ahead of playback; no preview prefetch needed while within covered range
+            if pos_ms <= full_end_ms - PREFETCH_MARGIN_MS then
+                return
+            end
+        end
+    end
+
+    -- 2. Otherwise (before full stream catches up, or user seeked ahead): lookahead prefetch
+    if state.preview_disabled or state.preview_busy then
+        return
+    end
     if not pos then
         return
     end
-    local pos_ms = math.floor(pos * 1000)
+
     if not state.cov_start_ms or not state.cov_end_ms or
-       pos_ms < state.cov_start_ms or pos_ms > (state.cov_end_ms - 3000) then
-        run_preview_window(job, pos_ms)
+       pos_ms < state.cov_start_ms or pos_ms > state.cov_end_ms then
+        -- Outside current preview window (initial or seek jump): grab [-5, +15] around pos_ms
+        run_preview_window(job, pos_ms, 5, 15)
+    elseif pos_ms > (state.cov_end_ms - PREFETCH_MARGIN_MS) then
+        -- Approaching end of preview buffer (<25s left): prefetch next 20 lines ahead of cov_end_ms
+        run_preview_window(job, state.cov_end_ms + 500, 0, 20)
     end
 end
 
@@ -353,12 +433,13 @@ local function launch_dual_stage(paths, input_sub, output_sub, source_ext, video
     state.job_id = state.job_id + 1
     local job_id = state.job_id
 
-    stop_preview_timer()
-    cleanup_preview_files()
+    stop_monitor_timer()
+    cleanup_temp_files()
 
     local tag = fnv1a_hex(tostring(os.time()) .. "|" .. tostring(job_id) .. "|" .. output_sub)
     local preview_output = utils.join_path(paths.cache_dir, string.format("preview_%s%s", tag, source_ext or ".ass"))
     local preview_cache = utils.join_path(paths.cache_dir, string.format("preview_%s.cache", tag))
+    local progress_file = utils.join_path(paths.cache_dir, string.format("progress_%s.txt", tag))
 
     local job = {
         id = job_id,
@@ -367,6 +448,7 @@ local function launch_dual_stage(paths, input_sub, output_sub, source_ext, video
         output_sub = output_sub,
         preview_output = preview_output,
         preview_cache = preview_cache,
+        progress_file = progress_file,
         video_title = video_title,
         cleanup_input = cleanup_input,
     }
@@ -375,22 +457,26 @@ local function launch_dual_stage(paths, input_sub, output_sub, source_ext, video
     state.preview_busy = false
     state.preview_disabled = false
     state.preview_sid = nil
+    state.full_sid = nil
     state.preview_output = preview_output
     state.preview_cache = preview_cache
+    state.progress_file = progress_file
     state.cov_start_ms = nil
     state.cov_end_ms = nil
+    state.full_cov_end_ms = -1
+    state.full_flushed_done = 0
     state.active_job = job
     state.need_config_prompted = false
 
     set_busy(true, "翻译中...")
-    show_osd("AI 字幕翻译中（优先加载当前片段，后台翻译完整字幕）...", 5)
+    show_osd("AI 字幕翻译中（优先加载当前片段，后台流式翻译整篇字幕）...", 5)
 
-    -- Stage 1: Fast ±5 lines preview around current playback position
+    -- Stage 1: Fast lookahead preview [-5, +15] around current playback position
     local cur_pos = mp.get_property_number("time-pos") or 0
-    run_preview_window(job, math.floor(cur_pos * 1000))
-    state.preview_timer = mp.add_periodic_timer(1.5, check_preview_window)
+    run_preview_window(job, math.floor(cur_pos * 1000), 5, 15)
+    state.monitor_timer = mp.add_periodic_timer(1.5, monitor_translation)
 
-    -- Stage 2: Full-subtitle context translation in background
+    -- Stage 2: Full-subtitle context translation with live SSE streaming flush
     mp.command_native_async({
         name = "subprocess",
         playback_only = false,
@@ -404,6 +490,7 @@ local function launch_dual_stage(paths, input_sub, output_sub, source_ext, video
             "--output", output_sub,
             "--title", video_title,
             "--dict-dir", paths.dict_dir,
+            "--progress-file", progress_file,
         },
     }, function(success, res, err)
         if cleanup_input and input_sub then
@@ -413,18 +500,19 @@ local function launch_dual_stage(paths, input_sub, output_sub, source_ext, video
         if job_id ~= state.job_id then
             os.remove(preview_output)
             os.remove(preview_cache)
+            os.remove(progress_file)
             return
         end
 
-        -- Full pass ended: permanently stop all ±5 preview requests for this job
+        -- Full pass completed: permanently stop all preview requests & monitoring
         state.full_done = true
         state.preview_disabled = true
         state.active_job = nil
-        stop_preview_timer()
+        stop_monitor_timer()
         set_busy(false, "")
 
         if not success or not res then
-            cleanup_preview_files()
+            cleanup_temp_files()
             show_osd("AI 字幕翻译启动失败: " .. tostring(err or "未知错误"), 5)
             return
         end
@@ -448,7 +536,7 @@ local function launch_dual_stage(paths, input_sub, output_sub, source_ext, video
         end
 
         if need_config then
-            cleanup_preview_files()
+            cleanup_temp_files()
             if not state.need_config_prompted then
                 state.need_config_prompted = true
                 show_osd("请先在设置中填写 API Key（简繁中文互转无需 API）", 5)
@@ -460,22 +548,26 @@ local function launch_dual_stage(paths, input_sub, output_sub, source_ext, video
         if res.status == 0 and done_path and done_path ~= "" then
             local prev_sid = state.preview_sid
             state.preview_sid = nil
-            mp.commandv("sub-add", done_path, "select")
+            if state.full_sid then
+                mp.commandv("sub-reload", tostring(state.full_sid))
+                mp.set_property_number("sid", state.full_sid)
+            else
+                mp.commandv("sub-add", done_path, "select")
+                state.full_sid = mp.get_property_number("sid")
+            end
             if prev_sid then
                 mp.commandv("sub-remove", tostring(prev_sid))
             end
-            cleanup_preview_files()
+            cleanup_temp_files()
             if used_local_dict then
                 show_osd("本地 OpenCC 简繁转换完成，已自动加载字幕", 4)
-            elseif prev_sid then
-                show_osd("完整 AI 字幕翻译完成，已自动切换（已停止局部预览）", 4)
             else
-                show_osd("AI 字幕翻译完成，已自动加载字幕", 4)
+                show_osd("完整 AI 字幕翻译完成，已无缝切换", 4)
             end
             return
         end
 
-        cleanup_preview_files()
+        cleanup_temp_files()
         local reason = err_text or trim(res.stderr or "")
         if reason == "" then
             reason = "退出码 " .. tostring(res.status)
@@ -596,16 +688,17 @@ open_settings = function()
     end)
 end
 
-mp.register_event("seek", check_preview_window)
+mp.register_event("seek", monitor_translation)
 mp.register_event("end-file", function()
     state.job_id = state.job_id + 1
     state.full_done = true
     state.preview_disabled = true
     state.preview_busy = false
     state.preview_sid = nil
+    state.full_sid = nil
     state.active_job = nil
-    stop_preview_timer()
-    cleanup_preview_files()
+    stop_monitor_timer()
+    cleanup_temp_files()
     if state.busy then
         set_busy(false, "")
     end

@@ -258,7 +258,10 @@ mp.add_key_binding(nil, "select-sid", function (t)
         local track_id = mp.get_property_native("sid")
 
         local busy = mp.get_property_bool("user-data/ai-sub/busy", false)
-        local status = mp.get_property("user-data/ai-sub/status") or ""
+        local status = mp.get_property_native("user-data/ai-sub/status")
+        if type(status) ~= "string" then
+            status = ""
+        end
         local ai_label = "AI 字幕翻译"
         if busy then
             ai_label = status ~= "" and ("AI 字幕翻译（" .. status .. "）") or "AI 字幕翻译（翻译中...）"

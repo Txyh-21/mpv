@@ -165,6 +165,7 @@ struct vo_w32_state {
     double display_fps;
 
     bool moving;
+    atomic_bool moving_atomic;
 
     union {
         uint8_t snapped;
@@ -1403,6 +1404,7 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam,
     }
     case WM_ENTERSIZEMOVE:
         w32->moving = true;
+        atomic_store_explicit(&w32->moving_atomic, true, memory_order_release);
         if (w32->snapped != 0) {
             // Save the cursor offset from the window borders,
             // so the player window can be unsnapped later
@@ -1416,6 +1418,7 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam,
         break;
     case WM_EXITSIZEMOVE:
         w32->moving = false;
+        atomic_store_explicit(&w32->moving_atomic, false, memory_order_release);
         if (w32->pending_resize)
             window_resize(w32);
         signal_events(w32, VO_EVENT_WIN_STATE);
@@ -2656,6 +2659,12 @@ HWND vo_w32_hwnd(struct vo *vo)
 {
     struct vo_w32_state *w32 = vo->w32;
     return w32->window; // immutable, so no synchronization needed
+}
+
+bool vo_w32_is_moving(struct vo *vo)
+{
+    struct vo_w32_state *w32 = vo ? vo->w32 : NULL;
+    return w32 && atomic_load_explicit(&w32->moving_atomic, memory_order_acquire);
 }
 
 void vo_w32_swapchain(struct vo *vo, void *swapchain)

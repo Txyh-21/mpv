@@ -296,6 +296,57 @@ end
 
 local open_settings -- forward declaration
 
+local function norm_path(p)
+    return (p or ""):gsub("/", "\\"):lower()
+end
+
+local function find_sub_track_id_by_path(target_path)
+    if not target_path or target_path == "" then
+        return nil
+    end
+    local want = norm_path(target_path)
+    local tracks = mp.get_property_native("track-list") or {}
+    local found = nil
+    for _, t in ipairs(tracks) do
+        if t.type == "sub" and t.external and norm_path(t["external-filename"]) == want then
+            found = t.id
+        end
+    end
+    return found
+end
+
+local function remove_ai_sub_tracks(paths_set, cache_dir)
+    local norm_cache = cache_dir and norm_path(cache_dir) or nil
+    local targets = {}
+    for _, p in ipairs(paths_set or {}) do
+        if p and p ~= "" then
+            targets[norm_path(p)] = true
+        end
+    end
+    local tracks = mp.get_property_native("track-list") or {}
+    -- Remove in reverse order so track indices stay stable
+    for i = #tracks, 1, -1 do
+        local t = tracks[i]
+        if t.type == "sub" and t.external then
+            local ep = norm_path(t["external-filename"])
+            local in_cache = norm_cache and ep:sub(1, #norm_cache) == norm_cache
+            if targets[ep] or in_cache then
+                mp.commandv("sub-remove", tostring(t.id))
+            end
+        end
+    end
+end
+
+local function replace_and_select_sub(path, title, cleanup_paths, cache_dir)
+    remove_ai_sub_tracks(cleanup_paths, cache_dir)
+    mp.commandv("sub-add", path, "select", title or "AI 译文")
+    local sid = find_sub_track_id_by_path(path)
+    if sid then
+        mp.set_property_number("sid", sid)
+    end
+    return sid
+end
+
 local function run_preview_window(job, anchor_ms, before_n, after_n)
     if not job or job.id ~= state.job_id then
         return
@@ -354,13 +405,15 @@ local function run_preview_window(job, anchor_ms, before_n, after_n)
                 if state.full_sid and state.full_cov_end_ms >= pos_ms + 5000 then
                     return
                 end
-                if not state.preview_sid then
-                    mp.commandv("sub-add", ppath, "select")
-                    state.preview_sid = mp.get_property_number("sid")
+                local first_preview = (state.preview_sid == nil)
+                state.preview_sid = replace_and_select_sub(
+                    ppath,
+                    "AI 预览字幕",
+                    { ppath, job.preview_output },
+                    nil
+                )
+                if first_preview then
                     show_osd("已加载预览字幕，后台正在流式翻译完整字幕...", 3.5)
-                else
-                    mp.commandv("sub-reload", tostring(state.preview_sid))
-                    mp.set_property_number("sid", state.preview_sid)
                 end
                 return
             end
@@ -390,19 +443,14 @@ local function monitor_translation()
 
         -- Full stream covers current playback position with >= 5s cushion: seamlessly take over!
         if pos_ms <= full_end_ms - 5000 then
-            if not state.full_sid then
-                local prev_sid = state.preview_sid
+            if not state.full_sid or grew then
                 state.preview_sid = nil
-                mp.commandv("sub-add", job.output_sub, "select")
-                state.full_sid = mp.get_property_number("sid")
-                if prev_sid then
-                    mp.commandv("sub-remove", tostring(prev_sid))
-                end
-            elseif grew then
-                mp.commandv("sub-reload", tostring(state.full_sid))
-                if mp.get_property_number("sid") ~= state.full_sid then
-                    mp.set_property_number("sid", state.full_sid)
-                end
+                state.full_sid = replace_and_select_sub(
+                    job.output_sub,
+                    "AI 译文 (" .. job.target_lang .. ")",
+                    { job.preview_output, job.output_sub },
+                    job.paths.cache_dir
+                )
             end
             -- Full stream is ahead of playback; no preview prefetch needed while within covered range
             if pos_ms <= full_end_ms - PREFETCH_MARGIN_MS then
@@ -429,7 +477,7 @@ local function monitor_translation()
     end
 end
 
-local function launch_dual_stage(paths, input_sub, output_sub, source_ext, video_title, cleanup_input)
+local function launch_dual_stage(paths, input_sub, output_sub, source_ext, video_title, target_lang, cleanup_input)
     state.job_id = state.job_id + 1
     local job_id = state.job_id
 
@@ -450,6 +498,7 @@ local function launch_dual_stage(paths, input_sub, output_sub, source_ext, video
         preview_cache = preview_cache,
         progress_file = progress_file,
         video_title = video_title,
+        target_lang = target_lang or "简体中文",
         cleanup_input = cleanup_input,
     }
 
@@ -546,18 +595,16 @@ local function launch_dual_stage(paths, input_sub, output_sub, source_ext, video
         end
 
         if res.status == 0 and done_path and done_path ~= "" then
-            local prev_sid = state.preview_sid
             state.preview_sid = nil
-            if state.full_sid then
-                mp.commandv("sub-reload", tostring(state.full_sid))
-                mp.set_property_number("sid", state.full_sid)
-            else
-                mp.commandv("sub-add", done_path, "select")
-                state.full_sid = mp.get_property_number("sid")
-            end
-            if prev_sid then
-                mp.commandv("sub-remove", tostring(prev_sid))
-            end
+            local title = used_local_dict
+                and ("简繁转换 (" .. job.target_lang .. ")")
+                or ("AI 译文 (" .. job.target_lang .. ")")
+            state.full_sid = replace_and_select_sub(
+                done_path,
+                title,
+                { preview_output, output_sub, done_path },
+                paths.cache_dir
+            )
             cleanup_temp_files()
             if used_local_dict then
                 show_osd("本地 OpenCC 简繁转换完成，已自动加载字幕", 4)
@@ -593,6 +640,7 @@ local function start_translate(explicit_sid_str)
     local paths = get_paths()
     local cfg = read_config(paths.config_path)
     local video_title = get_video_title()
+    local target_lang = effective_target_lang(cfg)
 
     local ext_path = track["external-filename"]
     local is_local_ext = track.external and ext_path and ext_path ~= "" and
@@ -605,7 +653,7 @@ local function start_translate(explicit_sid_str)
             ext = ".srt"
         end
         local output_sub = compute_output_path(paths, cfg, ext, track.id)
-        launch_dual_stage(paths, ext_path, output_sub, ext, video_title, false)
+        launch_dual_stage(paths, ext_path, output_sub, ext, video_title, target_lang, false)
         return
     end
 
@@ -625,7 +673,7 @@ local function start_translate(explicit_sid_str)
             show_osd("提取内封字幕失败: " .. tostring(e or "该轨道不支持导出"), 5)
             return
         end
-        launch_dual_stage(paths, temp_export, output_sub, ".ass", video_title, true)
+        launch_dual_stage(paths, temp_export, output_sub, ".ass", video_title, target_lang, true)
     end)
 end
 

@@ -288,7 +288,8 @@ static void d3d11_swap_buffers(struct ra_swapchain *sw)
 
     m_config_cache_update(p->opts_cache);
 
-    HRESULT hr = IDXGISwapChain_Present(p->swapchain, p->opts->sync_interval, 0);
+    UINT sync_interval = vo_w32_is_moving(sw->ctx->vo) ? 0 : p->opts->sync_interval;
+    HRESULT hr = IDXGISwapChain_Present(p->swapchain, sync_interval, 0);
     if (hr == S_OK)
         return;
 

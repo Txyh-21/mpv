@@ -504,11 +504,23 @@ static DWORD WINAPI api_test_thread_proc(LPVOID param)
         } else {
             char trimmed[256] = {0};
             if (reply.data) {
-                strncpy(trimmed, reply.data, sizeof(trimmed) - 1);
-                trim_utf8(trimmed);
-                for (char *p = trimmed; *p; p++) {
-                    if (*p == '\r' || *p == '\n') *p = ' ';
+                /* Strip &nbsp; and normalize newlines/tabs to single spaces */
+                size_t out_i = 0;
+                for (const char *p = reply.data; *p && out_i + 1 < sizeof(trimmed); ) {
+                    if (strncmp(p, "&nbsp;", 6) == 0) {
+                        p += 6;
+                        if (out_i > 0 && trimmed[out_i - 1] != ' ')
+                            trimmed[out_i++] = ' ';
+                    } else if (*p == '\r' || *p == '\n' || *p == '\t') {
+                        p++;
+                        if (out_i > 0 && trimmed[out_i - 1] != ' ')
+                            trimmed[out_i++] = ' ';
+                    } else {
+                        trimmed[out_i++] = *p++;
+                    }
                 }
+                trimmed[out_i] = '\0';
+                trim_utf8(trimmed);
             }
             if (ai_sub_check_test_reply(trimmed)) {
                 res->ok = true;
@@ -736,7 +748,11 @@ static void update_custom_lang_enabled(void)
 {
     int sel = (int)SendMessageW(g_cmb_lang, CB_GETCURSEL, 0, 0);
     BOOL is_custom = (sel == kPresetLangCount - 1);
+    SetWindowPos(g_cmb_lang, NULL, 0, 0,
+                 dpi_scale(is_custom ? 170 : 372), dpi_scale(260),
+                 SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
     EnableWindow(g_edt_custom_lang, is_custom);
+    ShowWindow(g_edt_custom_lang, is_custom ? SW_SHOW : SW_HIDE);
 }
 
 static void collect_and_save_config(void)
@@ -951,7 +967,7 @@ static LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 
         /* API Test Status */
         g_lbl_test_status = CreateWindowExW(0, L"STATIC", L"",
-                                            WS_CHILD | WS_VISIBLE | SS_LEFT | SS_ENDELLIPSIS,
+                                            WS_CHILD | WS_VISIBLE | SS_LEFT | SS_ENDELLIPSIS | SS_NOPREFIX,
                                             dpi_scale(lx), dpi_scale(y), dpi_scale(492), dpi_scale(22),
                                             hwnd, (HMENU)(intptr_t)IDC_LBL_TEST_STATUS, GetModuleHandleW(NULL), NULL);
         SendMessageW(g_lbl_test_status, WM_SETFONT, (WPARAM)g_font_small, TRUE);

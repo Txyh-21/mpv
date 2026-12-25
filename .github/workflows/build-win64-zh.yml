@@ -34,13 +34,19 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Fingerprint base container libraries
+        id: base-fp
+        run: |
+          HASH=$(cat /opt/ffbuild/lib/pkgconfig/*.pc 2>/dev/null | sha256sum | cut -c1-16)
+          echo "hash=${HASH}" >> "$GITHUB_OUTPUT"
+
       - name: Restore compiled third-party dependencies cache
         id: deps-cache
         if: ${{ !inputs.rebuild_deps }}
         uses: actions/cache@v4
         with:
           path: .deps-cache
-          key: win64-gpl-deps-${{ hashFiles('ci/build-mingw64-full.sh') }}-v1
+          key: win64-gpl-deps-${{ steps.base-fp.outputs.hash }}-${{ hashFiles('ci/build-mingw64-full.sh') }}-v2
 
       - name: Build static Windows 64-bit mpv
         id: build

@@ -660,7 +660,8 @@ try {
         "portable_config\script-opts\modernz.conf",
         "portable_config\script-opts\thumbfast.conf",
         "portable_config\script-opts\updater.conf",
-        "portable_config\script-opts\autoload.conf"
+        "portable_config\script-opts\autoload.conf",
+        "portable_config\script-opts\ai_sub.json"
     )
 
     Get-ChildItem -Path $extractDir -Recurse -File | ForEach-Object {

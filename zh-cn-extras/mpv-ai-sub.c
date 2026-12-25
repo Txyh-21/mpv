@@ -401,6 +401,15 @@ static BtnState g_st_close = { FALSE, FALSE };
 static BtnState g_st_toggle = { FALSE, FALSE };
 static BtnState g_st_test = { FALSE, FALSE };
 
+typedef struct {
+    SubDoc *doc;
+    const char *out_path_u8;
+    const WCHAR *progress_file_w;
+    bool bilingual;
+    bool preserve_ass;
+    size_t last_flushed;
+} StreamFlushCtx;
+
 /* Forward declarations for HTTP helpers used by Test Connection thread */
 static bool build_endpoint_url(const char *base_url, char *out_url, size_t out_size);
 static bool is_local_endpoint(const char *url);
@@ -411,6 +420,7 @@ static bool winhttp_chat_request(const char *endpoint_url,
                                  size_t req_len,
                                  size_t total_entries,
                                  size_t base_done,
+                                 StreamFlushCtx *sctx,
                                  StrBuf *out_content,
                                  char *out_finish_reason,
                                  size_t fr_size,
@@ -459,7 +469,7 @@ static DWORD WINAPI api_test_thread_proc(LPVOID param)
             res->ok = false;
             wcsncpy(res->message, L"failed（构造测试请求失败）", 511);
         } else if (!winhttp_chat_request(endpoint, job->api_key, job->use_proxy,
-                                         req_json.data, req_json.len, 0, 0,
+                                         req_json.data, req_json.len, 0, 0, NULL,
                                          &reply, finish_reason, sizeof(finish_reason),
                                          err_msg, sizeof(err_msg))) {
             res->ok = false;
@@ -1344,6 +1354,72 @@ static bool curl_socks_chat_request(const char *endpoint_url,
     return parsed;
 }
 
+static bool sub_doc_write_atomic(const SubDoc *doc, const char *out_path_u8,
+                                 bool bilingual, bool preserve_ass)
+{
+    if (!doc || !out_path_u8 || !out_path_u8[0])
+        return false;
+    char tmp_u8[MAX_PATH * 4 + 16];
+    snprintf(tmp_u8, sizeof(tmp_u8), "%s.part", out_path_u8);
+    if (!sub_doc_write(doc, tmp_u8, bilingual, preserve_ass))
+        return false;
+
+    WCHAR *tmp_w = utf8_to_wide(tmp_u8);
+    WCHAR *dst_w = utf8_to_wide(out_path_u8);
+    bool ok = false;
+    if (tmp_w && dst_w) {
+        ok = MoveFileExW(tmp_w, dst_w, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+        if (!ok) {
+            /* Fallback: direct write if destination is briefly locked by reader */
+            DeleteFileW(tmp_w);
+            ok = sub_doc_write(doc, out_path_u8, bilingual, preserve_ass);
+        }
+    }
+    free(tmp_w);
+    free(dst_w);
+    return ok;
+}
+
+static void write_progress_file_atomic(const WCHAR *progress_w, size_t done,
+                                       size_t total, int64_t cov_end_ms)
+{
+    if (!progress_w || !progress_w[0])
+        return;
+    ensure_parent_dir_wide(progress_w);
+    WCHAR tmp_w[MAX_PATH * 4 + 16];
+    _snwprintf(tmp_w, (sizeof(tmp_w) / sizeof(tmp_w[0])) - 1, L"%s.tmp", progress_w);
+    tmp_w[(sizeof(tmp_w) / sizeof(tmp_w[0])) - 1] = L'\0';
+
+    FILE *fp = _wfopen(tmp_w, L"wb");
+    if (!fp)
+        return;
+    fprintf(fp, "%zu\t%zu\t%lld\n", done, total, (long long)cov_end_ms);
+    fclose(fp);
+    if (!MoveFileExW(tmp_w, progress_w, MOVEFILE_REPLACE_EXISTING)) {
+        DeleteFileW(tmp_w);
+    }
+}
+
+static void flush_stream_progress(StreamFlushCtx *sctx, const char *ai_text)
+{
+    if (!sctx || !sctx->doc || !ai_text || !ai_text[0])
+        return;
+    ai_sub_apply_numbered_translations(sctx->doc, ai_text);
+    size_t contig = ai_sub_first_missing_index(sctx->doc);
+    if (contig == 0)
+        return;
+    bool should_flush = (sctx->last_flushed == 0 && contig >= 10) ||
+                        (contig >= sctx->last_flushed + 15) ||
+                        (contig >= sctx->doc->count && contig > sctx->last_flushed);
+    if (!should_flush)
+        return;
+    sctx->last_flushed = contig;
+    if (sub_doc_write_atomic(sctx->doc, sctx->out_path_u8, sctx->bilingual, sctx->preserve_ass)) {
+        int64_t cov_end_ms = sctx->doc->entries[contig - 1].end_ms;
+        write_progress_file_atomic(sctx->progress_file_w, contig, sctx->doc->count, cov_end_ms);
+    }
+}
+
 static bool winhttp_chat_request(const char *endpoint_url,
                                  const char *api_key,
                                  bool use_proxy,
@@ -1351,6 +1427,7 @@ static bool winhttp_chat_request(const char *endpoint_url,
                                  size_t req_len,
                                  size_t total_entries,
                                  size_t base_done,
+                                 StreamFlushCtx *sctx,
                                  StrBuf *out_content,
                                  char *out_finish_reason,
                                  size_t fr_size,
@@ -1498,6 +1575,8 @@ static bool winhttp_chat_request(const char *endpoint_url,
                                     char pmsg[128];
                                     snprintf(pmsg, sizeof(pmsg), "AI 翻译中 (%zu/%zu)", done_now, total_entries);
                                     emit_progress(pct, pmsg);
+                                    if (sctx)
+                                        flush_stream_progress(sctx, out_content->data);
                                 }
                             }
                         }
@@ -1643,8 +1722,9 @@ static void save_preview_cache_wide(const WCHAR *cache_w, const SubDoc *doc)
 static int run_translate_mode(const WCHAR *config_w, const WCHAR *input_w,
                               const WCHAR *output_w, const WCHAR *title_w,
                               const WCHAR *dict_dir_w,
-                              bool window_mode, int64_t window_ms, int window_radius,
-                              const WCHAR *cache_w)
+                              bool window_mode, int64_t window_ms,
+                              int window_before, int window_after,
+                              const WCHAR *cache_w, const WCHAR *progress_file_w)
 {
     char *cfg_u8 = wide_to_utf8(config_w);
     char *in_u8 = wide_to_utf8(input_w);
@@ -1694,7 +1774,7 @@ static int run_translate_mode(const WCHAR *config_w, const WCHAR *input_w,
             free(cfg_u8); free(in_u8); free(out_u8); free(title_u8); free(dict_u8);
             return 0;
         }
-        if (doc.count <= 15) {
+        if (doc.count <= 20) {
             write_stdout_utf8("SKIP_SHORT\n");
             sub_doc_free(&doc);
             free(cfg_u8); free(in_u8); free(out_u8); free(title_u8); free(dict_u8);
@@ -1736,7 +1816,7 @@ static int run_translate_mode(const WCHAR *config_w, const WCHAR *input_w,
         return 3;
     }
 
-    /* 2a. Fast Preview Window Mode: translate [center - radius, center + radius] around playback position */
+    /* 2a. Lookahead Preview Window Mode: [center - before, center + after] with 5-line context chaining */
     if (window_mode) {
         if (cache_w && cache_w[0]) {
             size_t clen = 0;
@@ -1746,28 +1826,26 @@ static int run_translate_mode(const WCHAR *config_w, const WCHAR *input_w,
             free(cbuf);
         }
 
-        size_t rad = window_radius > 0 ? (size_t)window_radius : 5;
+        size_t before = window_before >= 0 ? (size_t)window_before : 5;
+        size_t after = window_after > 0 ? (size_t)window_after : 15;
         size_t center = ai_sub_find_index_at_time(&doc, window_ms);
-        size_t lo = center >= rad ? center - rad : 0;
-        size_t hi = center + rad + 1;
+        size_t lo = center >= before ? center - before : 0;
+        size_t hi = center + after + 1;
         if (hi > doc.count)
             hi = doc.count;
 
-        bool need_api = false;
-        for (size_t i = lo; i < hi; i++) {
-            if (!doc.entries[i].trans_text || !doc.entries[i].trans_text[0]) {
-                need_api = true;
-                break;
-            }
-        }
+        /* Skip leading entries in [lo, hi) already translated in cache */
+        size_t req_lo = lo;
+        while (req_lo < hi && doc.entries[req_lo].trans_text && doc.entries[req_lo].trans_text[0])
+            req_lo++;
 
-        if (need_api) {
+        if (req_lo < hi) {
             StrBuf req_json;
             sb_init(&req_json);
-            if (!ai_sub_build_request_json(&doc, lo, hi,
+            if (!ai_sub_build_request_json(&doc, req_lo, hi,
                                            title_u8 ? title_u8 : "",
                                            target_lang, cfg.model,
-                                           true, 0, &req_json)) {
+                                           true, 5, &req_json)) {
                 sb_free(&req_json);
                 emit_error("构造预览翻译请求失败");
                 sub_doc_free(&doc);
@@ -1781,7 +1859,7 @@ static int run_translate_mode(const WCHAR *config_w, const WCHAR *input_w,
             err_msg[0] = '\0';
             bool ok = winhttp_chat_request(endpoint, cfg.api_key, cfg.use_proxy,
                                            req_json.data, req_json.len,
-                                           hi - lo, 0,
+                                           hi - req_lo, 0, NULL,
                                            &ai_content, finish_reason, sizeof(finish_reason),
                                            err_msg, sizeof(err_msg));
             sb_free(&req_json);
@@ -1801,15 +1879,23 @@ static int run_translate_mode(const WCHAR *config_w, const WCHAR *input_w,
                 save_preview_cache_wide(cache_w, &doc);
         }
 
-        if (!sub_doc_write(&doc, out_u8, bilingual, cfg.preserve_ass_styles)) {
+        if (!sub_doc_write_atomic(&doc, out_u8, bilingual, cfg.preserve_ass_styles)) {
             emit_error("写入预览字幕文件失败");
             sub_doc_free(&doc);
             free(cfg_u8); free(in_u8); free(out_u8); free(title_u8); free(dict_u8);
             return 1;
         }
 
-        int64_t cov_start = doc.entries[lo].start_ms;
-        int64_t cov_end = doc.entries[hi - 1].end_ms;
+        /* Compute contiguous translated coverage around center */
+        size_t cov_lo = center;
+        while (cov_lo > 0 && doc.entries[cov_lo - 1].trans_text && doc.entries[cov_lo - 1].trans_text[0])
+            cov_lo--;
+        size_t cov_hi = center;
+        while (cov_hi + 1 < doc.count && doc.entries[cov_hi + 1].trans_text && doc.entries[cov_hi + 1].trans_text[0])
+            cov_hi++;
+
+        int64_t cov_start = doc.entries[cov_lo].start_ms;
+        int64_t cov_end = doc.entries[cov_hi].end_ms;
         char preview_line[MAX_PATH * 4 + 96];
         snprintf(preview_line, sizeof(preview_line), "PREVIEW\t%s\t%lld\t%lld\n",
                  out_u8, (long long)cov_start, (long long)cov_end);
@@ -1820,8 +1906,16 @@ static int run_translate_mode(const WCHAR *config_w, const WCHAR *input_w,
         return 0;
     }
 
-    /* 2b. Full-subtitle single-pass context translation */
+    /* 2b. Full-subtitle single-pass context translation with live SSE incremental flush */
     emit_progress(5, "正在发送整份字幕至 AI 翻译...");
+
+    StreamFlushCtx sctx = {0};
+    sctx.doc = &doc;
+    sctx.out_path_u8 = out_u8;
+    sctx.progress_file_w = progress_file_w;
+    sctx.bilingual = bilingual;
+    sctx.preserve_ass = cfg.preserve_ass_styles;
+    sctx.last_flushed = 0;
 
     size_t start_idx = 0;
     for (int attempt = 0; attempt < 4 && start_idx < doc.count; attempt++) {
@@ -1846,7 +1940,7 @@ static int run_translate_mode(const WCHAR *config_w, const WCHAR *input_w,
 
         bool ok = winhttp_chat_request(endpoint, cfg.api_key, cfg.use_proxy,
                                        req_json.data, req_json.len,
-                                       doc.count, start_idx,
+                                       doc.count, start_idx, &sctx,
                                        &ai_content, finish_reason, sizeof(finish_reason),
                                        err_msg, sizeof(err_msg));
         sb_free(&req_json);
@@ -1863,6 +1957,14 @@ static int run_translate_mode(const WCHAR *config_w, const WCHAR *input_w,
         sb_free(&ai_content);
 
         size_t next_missing = ai_sub_first_missing_index(&doc);
+        if (next_missing > sctx.last_flushed && next_missing > 0) {
+            sctx.last_flushed = next_missing;
+            if (sub_doc_write_atomic(&doc, out_u8, bilingual, cfg.preserve_ass_styles)) {
+                write_progress_file_atomic(progress_file_w, next_missing, doc.count,
+                                           doc.entries[next_missing - 1].end_ms);
+            }
+        }
+
         if (next_missing >= doc.count)
             break;
         if (applied == 0 && strcmp(finish_reason, "length") != 0)
@@ -1874,7 +1976,7 @@ static int run_translate_mode(const WCHAR *config_w, const WCHAR *input_w,
         emit_progress((int)((start_idx * 95) / doc.count), cont_msg);
     }
 
-    if (!sub_doc_write(&doc, out_u8, bilingual, cfg.preserve_ass_styles)) {
+    if (!sub_doc_write_atomic(&doc, out_u8, bilingual, cfg.preserve_ass_styles)) {
         emit_error("写入译文字幕文件失败");
         sub_doc_free(&doc);
         free(cfg_u8); free(in_u8); free(out_u8); free(title_u8); free(dict_u8);
@@ -1908,7 +2010,8 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmdLine, int nCmdSh
     bool mode_translate = false;
     bool window_mode = false;
     int64_t window_ms = 0;
-    int window_radius = 5;
+    int window_before = 5;
+    int window_after = 15;
     const WCHAR *config_w = NULL;
     const WCHAR *tracks_w = NULL;
     const WCHAR *input_w = NULL;
@@ -1916,6 +2019,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmdLine, int nCmdSh
     const WCHAR *title_w = NULL;
     const WCHAR *dict_dir_w = NULL;
     const WCHAR *cache_w = NULL;
+    const WCHAR *progress_file_w = NULL;
 
     for (int i = 1; i < argc; i++) {
         if (wcscmp(argv[i], L"--gui") == 0) {
@@ -1938,9 +2042,17 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmdLine, int nCmdSh
             window_mode = true;
             window_ms = _wcstoi64(argv[++i], NULL, 10);
         } else if (wcscmp(argv[i], L"--window-radius") == 0 && i + 1 < argc) {
-            window_radius = _wtoi(argv[++i]);
+            int r = _wtoi(argv[++i]);
+            window_before = r;
+            window_after = r;
+        } else if (wcscmp(argv[i], L"--window-before") == 0 && i + 1 < argc) {
+            window_before = _wtoi(argv[++i]);
+        } else if (wcscmp(argv[i], L"--window-after") == 0 && i + 1 < argc) {
+            window_after = _wtoi(argv[++i]);
         } else if (wcscmp(argv[i], L"--cache") == 0 && i + 1 < argc) {
             cache_w = argv[++i];
+        } else if (wcscmp(argv[i], L"--progress-file") == 0 && i + 1 < argc) {
+            progress_file_w = argv[++i];
         }
     }
 
@@ -1949,7 +2061,8 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmdLine, int nCmdSh
         rc = run_gui_mode(config_w, tracks_w);
     } else if (mode_translate && config_w && input_w && output_w) {
         rc = run_translate_mode(config_w, input_w, output_w, title_w, dict_dir_w,
-                                window_mode, window_ms, window_radius, cache_w);
+                                window_mode, window_ms, window_before, window_after,
+                                cache_w, progress_file_w);
     } else {
         emit_error("用法错误：需要 --gui 或 --translate 参数");
     }

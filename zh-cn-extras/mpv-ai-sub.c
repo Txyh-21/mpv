@@ -88,6 +88,7 @@
 #define IDC_BTN_CLOSE        2014
 #define IDC_BTN_TEST         2015
 #define IDC_LBL_TEST_STATUS  2016
+#define IDC_CMB_THINKING     2017
 
 #define WM_APP_TEST_DONE     (WM_APP + 10)
 
@@ -379,6 +380,7 @@ static HWND g_edt_base_url = NULL;
 static HWND g_edt_api_key = NULL;
 static HWND g_btn_toggle_key = NULL;
 static HWND g_edt_model = NULL;
+static HWND g_cmb_thinking = NULL;
 static HWND g_chk_proxy = NULL;
 static HWND g_chk_save_next = NULL;
 static HWND g_chk_keep_ass = NULL;
@@ -387,6 +389,22 @@ static HWND g_btn_save = NULL;
 static HWND g_btn_close = NULL;
 static HWND g_btn_test = NULL;
 static HWND g_lbl_test_status = NULL;
+
+static const WCHAR *kThinkingLabels[] = {
+    L"默认（不指定）",
+    L"关闭 (off)",
+    L"低 (low)",
+    L"中 (medium)",
+    L"高 (high)"
+};
+static const char *kThinkingValues[] = {
+    "auto",
+    "none",
+    "low",
+    "medium",
+    "high"
+};
+static const int kThinkingCount = (int)(sizeof(kThinkingValues) / sizeof(kThinkingValues[0]));
 
 static BOOL g_key_visible = FALSE;
 static int g_exit_code = 2;
@@ -432,6 +450,7 @@ typedef struct {
     char base_url[512];
     char api_key[512];
     char model[128];
+    char reasoning_effort[32];
     bool use_proxy;
 } TestApiJob;
 
@@ -465,7 +484,7 @@ static DWORD WINAPI api_test_thread_proc(LPVOID param)
         sb_init(&reply);
         char finish_reason[64] = {0};
 
-        if (!ai_sub_build_test_request_json(job->model, &req_json)) {
+        if (!ai_sub_build_test_request_json(job->model, job->reasoning_effort, &req_json)) {
             res->ok = false;
             wcsncpy(res->message, L"failed（构造测试请求失败）", 511);
         } else if (!winhttp_chat_request(endpoint, job->api_key, job->use_proxy,
@@ -746,6 +765,12 @@ static void collect_and_save_config(void)
     if (!g_cfg.model[0])
         strcpy(g_cfg.model, "gpt-4o-mini");
 
+    int think_idx = (int)SendMessageW(g_cmb_thinking, CB_GETCURSEL, 0, 0);
+    if (think_idx >= 0 && think_idx < kThinkingCount)
+        strcpy(g_cfg.reasoning_effort, kThinkingValues[think_idx]);
+    else
+        strcpy(g_cfg.reasoning_effort, "auto");
+
     g_cfg.use_proxy = (SendMessageW(g_chk_proxy, BM_GETCHECK, 0, 0) == BST_CHECKED);
     g_cfg.save_next_to_video = (SendMessageW(g_chk_save_next, BM_GETCHECK, 0, 0) == BST_CHECKED);
     g_cfg.preserve_ass_styles = (SendMessageW(g_chk_keep_ass, BM_GETCHECK, 0, 0) == BST_CHECKED);
@@ -874,6 +899,24 @@ static LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
                                       hwnd, (HMENU)(intptr_t)IDC_EDT_MODEL, GetModuleHandleW(NULL), NULL);
         SendMessageW(g_edt_model, WM_SETFONT, (WPARAM)g_font_ui, TRUE);
         set_edit_utf8(g_edt_model, g_cfg.model);
+        y += row;
+
+        /* Row 7: Reasoning / Thinking Effort */
+        add_label(hwnd, L"思考强度", lx, y + 4, lw, 22, g_font_ui);
+        g_cmb_thinking = CreateWindowExW(0, L"COMBOBOX", NULL,
+                                         WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST,
+                                         dpi_scale(rx), dpi_scale(y), dpi_scale(rw), dpi_scale(180),
+                                         hwnd, (HMENU)(intptr_t)IDC_CMB_THINKING, GetModuleHandleW(NULL), NULL);
+        SendMessageW(g_cmb_thinking, WM_SETFONT, (WPARAM)g_font_ui, TRUE);
+        int sel_think = 0;
+        for (int i = 0; i < kThinkingCount; i++) {
+            SendMessageW(g_cmb_thinking, CB_ADDSTRING, 0, (LPARAM)kThinkingLabels[i]);
+            if (strcmp(g_cfg.reasoning_effort, kThinkingValues[i]) == 0 ||
+                (i == 1 && strcmp(g_cfg.reasoning_effort, "off") == 0)) {
+                sel_think = i;
+            }
+        }
+        SendMessageW(g_cmb_thinking, CB_SETCURSEL, (WPARAM)sel_think, 0);
         y += row + 6;
 
         /* Checkboxes */
@@ -1007,6 +1050,11 @@ static LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
             get_edit_utf8(g_edt_model, job->model, sizeof(job->model));
             if (!job->model[0])
                 strcpy(job->model, "gpt-4o-mini");
+            int think_idx = (int)SendMessageW(g_cmb_thinking, CB_GETCURSEL, 0, 0);
+            if (think_idx >= 0 && think_idx < kThinkingCount)
+                strcpy(job->reasoning_effort, kThinkingValues[think_idx]);
+            else
+                strcpy(job->reasoning_effort, "auto");
             job->use_proxy = (SendMessageW(g_chk_proxy, BM_GETCHECK, 0, 0) == BST_CHECKED);
 
             g_testing = TRUE;
@@ -1098,7 +1146,7 @@ static int run_gui_mode(const WCHAR *config_w, const WCHAR *tracks_w, HWND owner
     g_dpi = query_window_dpi(owner_hwnd);
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
     DWORD ex_style = owner_hwnd ? 0 : WS_EX_TOOLWINDOW;
-    RECT rc = { 0, 0, dpi_scale(544), dpi_scale(506) };
+    RECT rc = { 0, 0, dpi_scale(544), dpi_scale(544) };
     AdjustWindowRectEx(&rc, style, FALSE, ex_style);
     int win_w = rc.right - rc.left;
     int win_h = rc.bottom - rc.top;
@@ -1873,6 +1921,7 @@ static int run_translate_mode(const WCHAR *config_w, const WCHAR *input_w,
             if (!ai_sub_build_request_json(&doc, req_lo, hi,
                                            title_u8 ? title_u8 : "",
                                            target_lang, cfg.model,
+                                           cfg.reasoning_effort,
                                            true, 5, &req_json)) {
                 sb_free(&req_json);
                 emit_error("构造预览翻译请求失败");
@@ -1953,6 +2002,7 @@ static int run_translate_mode(const WCHAR *config_w, const WCHAR *input_w,
         if (!ai_sub_build_request_json(&doc, start_idx, doc.count,
                                        title_u8 ? title_u8 : "",
                                        target_lang, cfg.model,
+                                       cfg.reasoning_effort,
                                        true, ctx_count, &req_json)) {
             sb_free(&req_json);
             emit_error("构造 AI 翻译请求失败");

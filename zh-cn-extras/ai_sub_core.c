@@ -335,6 +335,7 @@ void ai_sub_config_defaults(AiSubConfig *cfg)
     snprintf(cfg->api_base_url, sizeof(cfg->api_base_url), "%s", "https://api.openai.com/v1");
     cfg->api_key[0] = '\0';
     snprintf(cfg->model, sizeof(cfg->model), "%s", "gpt-4o-mini");
+    snprintf(cfg->reasoning_effort, sizeof(cfg->reasoning_effort), "%s", "auto");
     cfg->use_proxy = false;
     cfg->save_next_to_video = false; /* default: temp cache dir */
     cfg->preserve_ass_styles = true;
@@ -377,6 +378,7 @@ bool ai_sub_config_load(const char *path, AiSubConfig *cfg)
     json_get_string_field(buf, "api_base_url", cfg->api_base_url, sizeof(cfg->api_base_url));
     json_get_string_field(buf, "api_key", cfg->api_key, sizeof(cfg->api_key));
     json_get_string_field(buf, "model", cfg->model, sizeof(cfg->model));
+    json_get_string_field(buf, "reasoning_effort", cfg->reasoning_effort, sizeof(cfg->reasoning_effort));
     json_get_bool_field(buf, "use_proxy", &cfg->use_proxy);
     json_get_bool_field(buf, "save_next_to_video", &cfg->save_next_to_video);
     json_get_bool_field(buf, "preserve_ass_styles", &cfg->preserve_ass_styles);
@@ -403,6 +405,8 @@ bool ai_sub_config_save(const char *path, const AiSubConfig *cfg)
     sb_append_json_escaped(&sb, cfg->api_key);
     sb_append_str(&sb, ",\n  \"model\": ");
     sb_append_json_escaped(&sb, cfg->model);
+    sb_append_str(&sb, ",\n  \"reasoning_effort\": ");
+    sb_append_json_escaped(&sb, cfg->reasoning_effort[0] ? cfg->reasoning_effort : "auto");
     sb_append_str(&sb, ",\n  \"use_proxy\": ");
     sb_append_str(&sb, cfg->use_proxy ? "true" : "false");
     sb_append_str(&sb, ",\n  \"save_next_to_video\": ");
@@ -1174,12 +1178,28 @@ bool ai_sub_convert_doc_opencc(SubDoc *doc, const OpenccDict *dict)
  * OpenAI Chat Completions prompt builder & response/SSE parser
  * ========================================================================== */
 
+static const char *normalize_reasoning_effort(const char *effort)
+{
+    if (!effort || !effort[0])
+        return NULL;
+    if (ai_strcasecmp(effort, "off") == 0 || ai_strcasecmp(effort, "none") == 0)
+        return "none";
+    if (ai_strcasecmp(effort, "low") == 0)
+        return "low";
+    if (ai_strcasecmp(effort, "medium") == 0)
+        return "medium";
+    if (ai_strcasecmp(effort, "high") == 0)
+        return "high";
+    return NULL; /* "auto" or unrecognized -> omit field */
+}
+
 bool ai_sub_build_request_json(const SubDoc *doc,
                                size_t start_idx,
                                size_t end_idx,
                                const char *video_title,
                                const char *target_lang,
                                const char *model,
+                               const char *reasoning_effort,
                                bool stream,
                                size_t context_count,
                                StrBuf *out_json)
@@ -1239,12 +1259,22 @@ bool ai_sub_build_request_json(const SubDoc *doc,
         sb_append_char(&user_prompt, '\n');
     }
 
+    const char *norm_effort = normalize_reasoning_effort(reasoning_effort);
+    bool thinking_active = norm_effort && strcmp(norm_effort, "none") != 0;
+
     sb_init(out_json);
     sb_append_str(out_json, "{\"model\":");
     sb_append_json_escaped(out_json, model && model[0] ? model : "gpt-4o-mini");
     sb_append_str(out_json, ",\"stream\":");
     sb_append_str(out_json, stream ? "true" : "false");
-    sb_append_str(out_json, ",\"temperature\":0.3,\"messages\":[{\"role\":\"system\",\"content\":");
+    if (norm_effort) {
+        sb_append_str(out_json, ",\"reasoning_effort\":");
+        sb_append_json_escaped(out_json, norm_effort);
+    }
+    if (!thinking_active) {
+        sb_append_str(out_json, ",\"temperature\":0.3");
+    }
+    sb_append_str(out_json, ",\"messages\":[{\"role\":\"system\",\"content\":");
     sb_append_json_escaped(out_json, sys_prompt.data);
     sb_append_str(out_json, "},{\"role\":\"user\",\"content\":");
     sb_append_json_escaped(out_json, user_prompt.data);
@@ -1443,15 +1473,20 @@ static bool ai_contains_icase(const char *haystack, const char *needle)
     return false;
 }
 
-bool ai_sub_build_test_request_json(const char *model, StrBuf *out_json)
+bool ai_sub_build_test_request_json(const char *model, const char *reasoning_effort, StrBuf *out_json)
 {
     if (!out_json)
         return false;
+    const char *norm_effort = normalize_reasoning_effort(reasoning_effort);
     sb_append_str(out_json, "{\"model\":");
     sb_append_json_escaped(out_json, (model && model[0]) ? model : "gpt-4o-mini");
+    sb_append_str(out_json, ",\"stream\":false");
+    if (norm_effort) {
+        sb_append_str(out_json, ",\"reasoning_effort\":");
+        sb_append_json_escaped(out_json, norm_effort);
+    }
     sb_append_str(out_json,
-                  ",\"stream\":false,"
-                  "\"messages\":[{\"role\":\"user\",\"content\":\"please answer success\"}]}");
+                  ",\"messages\":[{\"role\":\"user\",\"content\":\"please answer success\"}]}");
     return out_json->data != NULL;
 }
 

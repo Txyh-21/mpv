@@ -20,6 +20,8 @@ typedef enum {
 
 typedef struct {
     int id;                 /* 1-based index for AI numbering */
+    int64_t start_ms;       /* Cue start timestamp in milliseconds */
+    int64_t end_ms;         /* Cue end timestamp in milliseconds */
     char *prefix;           /* ASS: "Dialogue: 0,0:00:01.00,0:00:04.00,Default,,0,0,0,," | SRT/VTT: timestamp line */
     char *leading_tags;     /* ASS leading override tags e.g. "{\\an8}" */
     char *orig_text;        /* Plain text to translate (UTF-8, newlines as \n) */
@@ -70,6 +72,7 @@ const char *ai_sub_effective_target_lang(const AiSubConfig *cfg);
 void sub_doc_free(SubDoc *doc);
 bool sub_doc_parse_buffer(const char *raw, size_t raw_len, const char *filename_hint, SubDoc *out);
 bool sub_doc_write(const SubDoc *doc, const char *out_path, bool bilingual, bool preserve_ass_styles);
+size_t ai_sub_find_index_at_time(const SubDoc *doc, int64_t pos_ms);
 
 /* Simplified / Traditional Chinese detection & OpenCC dictionary conversion */
 ZhScript ai_sub_detect_zh_script(const SubDoc *doc);
@@ -91,6 +94,10 @@ bool ai_sub_build_request_json(const SubDoc *doc,
                                bool stream,
                                size_t context_count,
                                StrBuf *out_json);
+
+/* Build connection test request ("please answer success") and validate AI reply */
+bool ai_sub_build_test_request_json(const char *model, StrBuf *out_json);
+bool ai_sub_check_test_reply(const char *reply);
 
 /* Parse "[1] text..." numbered lines into doc->entries[i].trans_text.
  * Returns number of entries populated. */

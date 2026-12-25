@@ -41,6 +41,8 @@ local state = {
     preview_disabled = false,
     preview_sid = nil,
     full_sid = nil,
+    active_ai_sid = 0,
+    active_ai_path = "",
     preview_output = nil,
     preview_cache = nil,
     progress_file = nil,
@@ -61,6 +63,17 @@ local function set_busy(busy, status_text)
     state.busy = busy
     mp.set_property_bool("user-data/ai-sub/busy", busy)
     mp.set_property("user-data/ai-sub/status", status_text or "")
+end
+
+local function set_active_ai_sub(sid, path)
+    local num_sid = tonumber(sid) or 0
+    if num_sid < 0 then
+        num_sid = 0
+    end
+    state.active_ai_sid = num_sid
+    state.active_ai_path = path or ""
+    mp.set_property_number("user-data/ai-sub/active-sid", num_sid)
+    mp.set_property("user-data/ai-sub/active-path", state.active_ai_path)
 end
 
 local function show_osd(text, duration)
@@ -191,11 +204,43 @@ local function is_bitmap_track(t)
     return BITMAP_CODECS[codec] == true
 end
 
+local function norm_path(p)
+    return (p or ""):gsub("/", "\\"):lower()
+end
+
+local function is_ai_generated_track(t, cache_dir)
+    if not t or t.type ~= "sub" then
+        return false
+    end
+    if state.active_ai_sid and state.active_ai_sid > 0 and t.id == state.active_ai_sid then
+        return true
+    end
+    if t.external and t["external-filename"] then
+        local ep = norm_path(t["external-filename"])
+        if state.active_ai_path and state.active_ai_path ~= "" and ep == norm_path(state.active_ai_path) then
+            return true
+        end
+        if cache_dir and cache_dir ~= "" then
+            local nc = norm_path(cache_dir)
+            if ep:sub(1, #nc) == nc then
+                return true
+            end
+        end
+    end
+    local title = t.title or ""
+    if title == "AI 预览字幕" or title:sub(1, #"AI 译文") == "AI 译文" or
+       title:sub(1, #"简繁转换 (") == "简繁转换 (" then
+        return true
+    end
+    return false
+end
+
 local function collect_text_sub_tracks()
+    local paths = get_paths()
     local tracks = mp.get_property_native("track-list") or {}
     local out = {}
     for _, t in ipairs(tracks) do
-        if t.type == "sub" and not is_bitmap_track(t) then
+        if t.type == "sub" and not is_bitmap_track(t) and not is_ai_generated_track(t, paths.cache_dir) then
             local parts = {}
             parts[#parts + 1] = string.format("#%d", t.id)
             if t.title and t.title ~= "" then
@@ -296,10 +341,6 @@ end
 
 local open_settings -- forward declaration
 
-local function norm_path(p)
-    return (p or ""):gsub("/", "\\"):lower()
-end
-
 local function find_sub_track_id_by_path(target_path)
     if not target_path or target_path == "" then
         return nil
@@ -343,6 +384,9 @@ local function replace_and_select_sub(path, title, cleanup_paths, cache_dir)
     local sid = find_sub_track_id_by_path(path)
     if sid then
         mp.set_property_number("sid", sid)
+        set_active_ai_sub(sid, path)
+    else
+        set_active_ai_sub(0, path)
     end
     return sid
 end
@@ -624,10 +668,39 @@ local function launch_dual_stage(paths, input_sub, output_sub, source_ext, video
     end)
 end
 
-local function start_translate(explicit_sid_str)
+local function has_sub_track_id(target_sid)
+    if not target_sid or target_sid <= 0 then
+        return false
+    end
+    local tracks = mp.get_property_native("track-list") or {}
+    for _, t in ipairs(tracks) do
+        if t.type == "sub" and t.id == target_sid then
+            return true
+        end
+    end
+    return false
+end
+
+local function start_translate(explicit_sid_str, force_str)
     if state.busy then
         show_osd("AI 字幕翻译正在进行中，请稍候...", 3)
         return
+    end
+
+    local force = (force_str == "force")
+    if not force and state.active_ai_sid and state.active_ai_sid > 0 then
+        if has_sub_track_id(state.active_ai_sid) then
+            local cur_sid = mp.get_property_native("sid")
+            if cur_sid == state.active_ai_sid then
+                mp.set_property("sid", "no")
+                return
+            elseif state.full_done then
+                mp.set_property_number("sid", state.active_ai_sid)
+                return
+            end
+        else
+            set_active_ai_sub(0, "")
+        end
     end
 
     local explicit_sid = tonumber(explicit_sid_str)
@@ -736,11 +809,21 @@ open_settings = function()
                     break
                 end
             end
-            start_translate(sid and sid > 0 and tostring(sid) or nil)
+            start_translate(sid and sid > 0 and tostring(sid) or "", "force")
         elseif res.status == 0 then
             show_osd("AI 字幕翻译设置已保存", 2.5)
         end
     end)
+end
+
+-- Initialize shared user-data properties for select.lua & context menu
+do
+    local init_paths = get_paths()
+    mp.set_property_bool("user-data/ai-sub/busy", false)
+    mp.set_property("user-data/ai-sub/status", "")
+    mp.set_property_number("user-data/ai-sub/active-sid", 0)
+    mp.set_property("user-data/ai-sub/active-path", "")
+    mp.set_property("user-data/ai-sub/cache-dir", init_paths.cache_dir or "")
 end
 
 mp.register_event("seek", monitor_translation)
@@ -752,6 +835,7 @@ mp.register_event("end-file", function()
     state.preview_sid = nil
     state.full_sid = nil
     state.active_job = nil
+    set_active_ai_sub(0, "")
     stop_monitor_timer()
     cleanup_temp_files()
     if state.busy then

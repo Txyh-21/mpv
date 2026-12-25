@@ -33,7 +33,7 @@ local script_opts = {
     monospace_font = "",
     font_size = 22,
     border_size = 1.65,
-    background_alpha = 20,
+    background_alpha = 10,
     gap = 0.2,
     padding = 18,
     menu_outline_size = 1,
@@ -43,8 +43,8 @@ local script_opts = {
     margin_y = -1,
     scale_with_window = "auto",
     focused_color = "#FFFFFF",
-    focused_back_color = "#4CC2FF",
-    match_color = "#60CDFF",
+    focused_back_color = "#FFFFFF",
+    match_color = "#FFFFFF",
     exact_match = false,
     case_sensitive = false,
     history_dedup = true,
@@ -800,7 +800,7 @@ local function render_select_card(ass, osd_w, osd_h, line_height, max_lines)
         action_x0 = action_x0,
     }
 
-    local accent_ass = color_option_to_ass(opts.focused_back_color)
+    local highlight_ass = color_option_to_ass(opts.focused_back_color)
     local back_alpha = string.format("%02x", math.min(255, math.max(0, opts.background_alpha)))
 
     -- 1. Soft floating drop shadow
@@ -812,14 +812,14 @@ local function render_select_card(ass, osd_w, osd_h, line_height, max_lines)
     ass:round_rect_cw(-2, -2, card_w + 2, card_h + 2, radius + 2, radius + 2)
     ass:draw_stop()
 
-    -- 2. Main dark-glass rounded card with subtle crisp border
+    -- 2. Main neutral dark-gray rounded card with subtle crisp border (#2B2B2B @ ~96%)
     ass:new_event()
     ass:an(7)
     ass:pos(card_x, card_y)
-    ass:append("{\\1c&H221C18&\\1a&H" .. back_alpha .. "&\\bord" ..
+    ass:append("{\\1c&H2B2B2B&\\1a&H" .. back_alpha .. "&\\bord" ..
                math.max(1, opts.menu_outline_size) .. "\\3c&H" ..
                color_option_to_ass(opts.menu_outline_color) ..
-               "&\\3a&HD8&\\blur0\\4a&Hff&}")
+               "&\\3a&HE0&\\blur0\\4a&Hff&}")
     ass:draw_start()
     ass:round_rect_cw(0, 0, card_w, card_h, radius, radius)
     ass:draw_stop()
@@ -839,16 +839,16 @@ local function render_select_card(ass, osd_w, osd_h, line_height, max_lines)
         local before_cur = ass_escape(line:sub(1, cursor - 1))
         local after_cur = ass_escape(line:sub(cursor))
         local cheight = opts.font_size * 8
-        local cglyph = "{\\r\\blur0\\3a&H00&\\3c&H" .. accent_ass ..
-                       "&\\xbord0.8\\ybord0\\xshad0\\yshad0\\p4\\pbo24}" ..
+        local cglyph = "{\\r\\blur0\\3a&H00&\\3c&HFFFFFF&" ..
+                       "\\xbord0.8\\ybord0\\xshad0\\yshad0\\p4\\pbo24}" ..
                        "m 0 0 l 1 0 l 1 " .. cheight .. " l 0 " .. cheight .. "{\\p0}"
         local query_style = "{\\r" .. font_tag .. "\\fs" .. math.max(16, opts.font_size - 2) ..
-                            "\\b0\\1c&HFFCD60&\\bord0\\blur0\\4a&Hff&\\q2\\clip(" ..
+                            "\\b0\\1c&HD4D4D4&\\bord0\\blur0\\4a&Hff&\\q2\\clip(" ..
                             (card_x + pad_x) .. ",0," .. header_clip_x1 .. "," .. osd_h .. ")}"
-        ass:append(header_style .. "{\\1c&HFAF6F3&}" .. ass_escape(clean_title) ..
+        ass:append(header_style .. "{\\1c&HF3F3F3&}" .. ass_escape(clean_title) ..
                    query_style .. "  ·  " .. before_cur .. cglyph .. query_style .. after_cur)
     else
-        ass:append(header_style .. "{\\1c&HFAF6F3&}" .. ass_escape(clean_title))
+        ass:append(header_style .. "{\\1c&HF3F3F3&}" .. ass_escape(clean_title))
     end
 
     if has_scrollbar then
@@ -856,7 +856,7 @@ local function render_select_card(ass, osd_w, osd_h, line_height, max_lines)
         ass:an(6)
         ass:pos(card_x + card_w - pad_x - 2, header_cy)
         ass:append("{\\r" .. font_tag .. "\\fs" .. math.max(14, opts.font_size - 4) ..
-                   "\\1c&H9E948B&\\bord0\\blur0\\4a&Hff&}" ..
+                   "\\1c&H9E9E9E&\\bord0\\blur0\\4a&Hff&}" ..
                    focused_match .. " / " .. #matches)
     end
 
@@ -870,7 +870,7 @@ local function render_select_card(ass, osd_w, osd_h, line_height, max_lines)
     ass:rect_cw(pad_x, 0, card_w - pad_x, 1)
     ass:draw_stop()
 
-    -- 4. Selectable items with modern rounded pill highlights
+    -- 4. Selectable items with neutral rounded pill highlights
     local items = get_matches_to_print()
     item_positions = {}
 
@@ -879,7 +879,7 @@ local function render_select_card(ass, osd_w, osd_h, line_height, max_lines)
         ass:an(5)
         ass:pos(card_x + card_w / 2, list_top + line_height / 2)
         ass:append("{\\r" .. font_tag .. "\\fs" .. math.max(16, opts.font_size - 2) ..
-                   "\\1c&H8E857D&\\bord0\\blur0\\4a&Hff&}无匹配项")
+                   "\\1c&H9E9E9E&\\bord0\\blur0\\4a&Hff&}无匹配项")
     end
 
     for i, item in ipairs(items) do
@@ -894,29 +894,20 @@ local function render_select_card(ass, osd_w, osd_h, line_height, max_lines)
         local pill_r = 8
 
         if is_focused then
-            -- Translucent Fluent accent pill
+            -- Neutral soft white-glass hover/focus pill (matches Win11 dark context menu)
             ass:new_event()
             ass:an(7)
             ass:pos(0, 0)
-            ass:append("{\\blur0\\bord0\\4a&Hff&\\1c&H" .. accent_ass .. "&\\1a&HD6&}")
+            ass:append("{\\blur0\\bord0\\4a&Hff&\\1c&H" .. highlight_ass .. "&\\1a&HE4&}")
             ass:draw_start()
             ass:round_rect_cw(pill_x0, pill_y0, pill_x1, pill_y1, pill_r, pill_r)
             ass:draw_stop()
-
-            -- Crisp left rounded accent indicator bar
-            ass:new_event()
-            ass:an(7)
-            ass:pos(0, 0)
-            ass:append("{\\blur0\\bord0\\4a&Hff&\\1c&H" .. accent_ass .. "&\\1a&H00&}")
-            ass:draw_start()
-            ass:round_rect_cw(pill_x0 + 3, pill_y0 + 7, pill_x0 + 6, pill_y1 - 7, 1.5, 1.5)
-            ass:draw_stop()
         elseif is_default then
-            -- Gentle highlight for currently active track when hovering elsewhere
+            -- Subtle highlight for currently active track when hovering elsewhere
             ass:new_event()
             ass:an(7)
             ass:pos(0, 0)
-            ass:append("{\\blur0\\bord0\\4a&Hff&\\1c&HFFFFFF&\\1a&HF0&}")
+            ass:append("{\\blur0\\bord0\\4a&Hff&\\1c&HFFFFFF&\\1a&HF2&}")
             ass:draw_start()
             ass:round_rect_cw(pill_x0, pill_y0, pill_x1, pill_y1, pill_r, pill_r)
             ass:draw_stop()
@@ -928,7 +919,7 @@ local function render_select_card(ass, osd_w, osd_h, line_height, max_lines)
                              and (action_x0 - 6)
                              or (pill_x1 - 10)
         local row_style = "{\\r" .. font_tag .. "\\fs" .. opts.font_size ..
-                          "\\1c&HECE3DC&\\bord0\\blur0\\4a&Hff&\\fsp0\\q2\\clip(" ..
+                          "\\1c&HE8E8E8&\\bord0\\blur0\\4a&Hff&\\fsp0\\q2\\clip(" ..
                           text_x .. ",0," .. text_clip_x1 .. "," .. osd_h .. ")}"
 
         ass:new_event()
@@ -940,21 +931,21 @@ local function render_select_card(ass, osd_w, osd_h, line_height, max_lines)
             local btn_cx = action_x0 + action_btn_w / 2
             local action_color
             if match_idx == hovered_action_match then
-                -- Rounded hover pill behind gear icon
+                -- Neutral rounded hover pill behind gear icon
                 local bw = 15
                 local bh = math.min(13, math.floor((line_height - 8) / 2))
                 ass:new_event()
                 ass:an(7)
                 ass:pos(0, 0)
-                ass:append("{\\blur0\\bord0\\4a&Hff&\\1c&H" .. accent_ass .. "&\\1a&HC4&}")
+                ass:append("{\\blur0\\bord0\\4a&Hff&\\1c&HFFFFFF&\\1a&HDB&}")
                 ass:draw_start()
                 ass:round_rect_cw(btn_cx - bw, item_y - bh, btn_cx + bw, item_y + bh, 7, 7)
                 ass:draw_stop()
-                action_color = "{\\1c&HFFCD60&}"
+                action_color = "{\\1c&HFFFFFF&}"
             elseif is_focused then
-                action_color = "{\\1c&HF4ECE5&}"
+                action_color = "{\\1c&HF3F3F3&}"
             else
-                action_color = "{\\1c&H9E948B&}"
+                action_color = "{\\1c&H9E9E9E&}"
             end
             ass:new_event()
             ass:an(5)

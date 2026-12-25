@@ -1,5 +1,6 @@
 -- ai_sub_translate.lua — AI 字幕翻译与本地简繁转换协调脚本 (Txyh-21/mpv)
--- 配合 ModernZ / select.lua 字幕菜单顶部 "AI 字幕翻译" 与右侧齿轮按钮使用。
+-- 支持长视频双阶段翻译：先极速翻译当前播放位置前后 5 句快速上屏，后台同时运行整篇完整上下文翻译；
+-- 完整字幕加载完成后自动无缝切换并停止局部预览翻译。
 
 local mp = require("mp")
 local utils = require("mp.utils")
@@ -28,8 +29,20 @@ local LANG_TAGS = {
 }
 
 local state = {
+    job_id = 0,
     busy = false,
+    full_done = false,
     gui_open = false,
+    preview_busy = false,
+    preview_disabled = false,
+    preview_sid = nil,
+    preview_output = nil,
+    preview_cache = nil,
+    cov_start_ms = nil,
+    cov_end_ms = nil,
+    active_job = nil,
+    preview_timer = nil,
+    need_config_prompted = false,
 }
 
 local function trim(s)
@@ -44,6 +57,24 @@ end
 
 local function show_osd(text, duration)
     mp.osd_message(text, duration or 4)
+end
+
+local function stop_preview_timer()
+    if state.preview_timer then
+        state.preview_timer:kill()
+        state.preview_timer = nil
+    end
+end
+
+local function cleanup_preview_files()
+    if state.preview_output then
+        os.remove(state.preview_output)
+        state.preview_output = nil
+    end
+    if state.preview_cache then
+        os.remove(state.preview_cache)
+        state.preview_cache = nil
+    end
 end
 
 local function get_exe_dir()
@@ -116,7 +147,6 @@ local function fnv1a_hex(s)
     local hash = 2166136261
     for i = 1, #s do
         local b = s:byte(i)
-        -- 32-bit FNV-1a without bitop dependency
         local xor = 0
         local bit = 1
         local a, c = hash, b
@@ -234,10 +264,133 @@ end
 
 local open_settings -- forward declaration
 
-local function run_helper_translate(paths, input_sub, output_sub, video_title, cleanup_input)
-    set_busy(true, "翻译中...")
-    show_osd("AI 字幕翻译中，请稍候...", 6)
+local function run_preview_window(job, pos_ms)
+    if not job or job.id ~= state.job_id then
+        return
+    end
+    if state.full_done or state.preview_disabled or state.preview_busy then
+        return
+    end
 
+    state.preview_busy = true
+    local target_ms = math.max(0, math.floor(pos_ms or 0))
+
+    mp.command_native_async({
+        name = "subprocess",
+        playback_only = false,
+        capture_stdout = true,
+        capture_stderr = true,
+        args = {
+            job.paths.helper_exe,
+            "--translate",
+            "--config", job.paths.config_path,
+            "--input", job.input_sub,
+            "--output", job.preview_output,
+            "--title", job.video_title,
+            "--dict-dir", job.paths.dict_dir,
+            "--window-ms", tostring(target_ms),
+            "--window-radius", "5",
+            "--cache", job.preview_cache,
+        },
+    }, function(success, res, _)
+        state.preview_busy = false
+        if job.id ~= state.job_id or state.full_done then
+            return
+        end
+        if not success or not res then
+            return
+        end
+
+        local stdout = res.stdout or ""
+        if res.status == 3 or stdout:find("NEED_CONFIG", 1, true) then
+            state.preview_disabled = true
+            return
+        end
+        if stdout:find("LOCAL_FAST", 1, true) or stdout:find("SKIP_SHORT", 1, true) then
+            state.preview_disabled = true
+            stop_preview_timer()
+            return
+        end
+
+        for line in stdout:gmatch("[^\r\n]+") do
+            local ppath, s_ms, e_ms = line:match("^PREVIEW\t([^\t]+)\t(%-?%d+)\t(%-?%d+)$")
+            if ppath then
+                state.cov_start_ms = tonumber(s_ms)
+                state.cov_end_ms = tonumber(e_ms)
+                if not state.preview_sid then
+                    mp.commandv("sub-add", ppath, "select")
+                    state.preview_sid = mp.get_property_number("sid")
+                    show_osd("已加载当前片段预览，后台正在翻译完整字幕...", 4)
+                else
+                    mp.commandv("sub-reload", tostring(state.preview_sid))
+                end
+                return
+            end
+        end
+    end)
+end
+
+local function check_preview_window()
+    if not state.busy or state.full_done or state.preview_disabled or state.preview_busy then
+        return
+    end
+    local job = state.active_job
+    if not job or job.id ~= state.job_id then
+        return
+    end
+    local pos = mp.get_property_number("time-pos")
+    if not pos then
+        return
+    end
+    local pos_ms = math.floor(pos * 1000)
+    if not state.cov_start_ms or not state.cov_end_ms or
+       pos_ms < state.cov_start_ms or pos_ms > (state.cov_end_ms - 3000) then
+        run_preview_window(job, pos_ms)
+    end
+end
+
+local function launch_dual_stage(paths, input_sub, output_sub, source_ext, video_title, cleanup_input)
+    state.job_id = state.job_id + 1
+    local job_id = state.job_id
+
+    stop_preview_timer()
+    cleanup_preview_files()
+
+    local tag = fnv1a_hex(tostring(os.time()) .. "|" .. tostring(job_id) .. "|" .. output_sub)
+    local preview_output = utils.join_path(paths.cache_dir, string.format("preview_%s%s", tag, source_ext or ".ass"))
+    local preview_cache = utils.join_path(paths.cache_dir, string.format("preview_%s.cache", tag))
+
+    local job = {
+        id = job_id,
+        paths = paths,
+        input_sub = input_sub,
+        output_sub = output_sub,
+        preview_output = preview_output,
+        preview_cache = preview_cache,
+        video_title = video_title,
+        cleanup_input = cleanup_input,
+    }
+
+    state.full_done = false
+    state.preview_busy = false
+    state.preview_disabled = false
+    state.preview_sid = nil
+    state.preview_output = preview_output
+    state.preview_cache = preview_cache
+    state.cov_start_ms = nil
+    state.cov_end_ms = nil
+    state.active_job = job
+    state.need_config_prompted = false
+
+    set_busy(true, "翻译中...")
+    show_osd("AI 字幕翻译中（优先加载当前片段，后台翻译完整字幕）...", 5)
+
+    -- Stage 1: Fast ±5 lines preview around current playback position
+    local cur_pos = mp.get_property_number("time-pos") or 0
+    run_preview_window(job, math.floor(cur_pos * 1000))
+    state.preview_timer = mp.add_periodic_timer(1.5, check_preview_window)
+
+    -- Stage 2: Full-subtitle context translation in background
     mp.command_native_async({
         name = "subprocess",
         playback_only = false,
@@ -256,9 +409,22 @@ local function run_helper_translate(paths, input_sub, output_sub, video_title, c
         if cleanup_input and input_sub then
             os.remove(input_sub)
         end
+
+        if job_id ~= state.job_id then
+            os.remove(preview_output)
+            os.remove(preview_cache)
+            return
+        end
+
+        -- Full pass ended: permanently stop all ±5 preview requests for this job
+        state.full_done = true
+        state.preview_disabled = true
+        state.active_job = nil
+        stop_preview_timer()
         set_busy(false, "")
 
         if not success or not res then
+            cleanup_preview_files()
             show_osd("AI 字幕翻译启动失败: " .. tostring(err or "未知错误"), 5)
             return
         end
@@ -282,21 +448,34 @@ local function run_helper_translate(paths, input_sub, output_sub, video_title, c
         end
 
         if need_config then
-            show_osd("请先在设置中填写 API Key（简繁中文互转无需 API）", 5)
-            open_settings()
+            cleanup_preview_files()
+            if not state.need_config_prompted then
+                state.need_config_prompted = true
+                show_osd("请先在设置中填写 API Key（简繁中文互转无需 API）", 5)
+                open_settings()
+            end
             return
         end
 
         if res.status == 0 and done_path and done_path ~= "" then
+            local prev_sid = state.preview_sid
+            state.preview_sid = nil
             mp.commandv("sub-add", done_path, "select")
+            if prev_sid then
+                mp.commandv("sub-remove", tostring(prev_sid))
+            end
+            cleanup_preview_files()
             if used_local_dict then
                 show_osd("本地 OpenCC 简繁转换完成，已自动加载字幕", 4)
+            elseif prev_sid then
+                show_osd("完整 AI 字幕翻译完成，已自动切换（已停止局部预览）", 4)
             else
                 show_osd("AI 字幕翻译完成，已自动加载字幕", 4)
             end
             return
         end
 
+        cleanup_preview_files()
         local reason = err_text or trim(res.stderr or "")
         if reason == "" then
             reason = "退出码 " .. tostring(res.status)
@@ -334,7 +513,7 @@ local function start_translate(explicit_sid_str)
             ext = ".srt"
         end
         local output_sub = compute_output_path(paths, cfg, ext, track.id)
-        run_helper_translate(paths, ext_path, output_sub, video_title, false)
+        launch_dual_stage(paths, ext_path, output_sub, ext, video_title, false)
         return
     end
 
@@ -354,7 +533,7 @@ local function start_translate(explicit_sid_str)
             show_osd("提取内封字幕失败: " .. tostring(e or "该轨道不支持导出"), 5)
             return
         end
-        run_helper_translate(paths, temp_export, output_sub, video_title, true)
+        launch_dual_stage(paths, temp_export, output_sub, ".ass", video_title, true)
     end)
 end
 
@@ -416,6 +595,21 @@ open_settings = function()
         end
     end)
 end
+
+mp.register_event("seek", check_preview_window)
+mp.register_event("end-file", function()
+    state.job_id = state.job_id + 1
+    state.full_done = true
+    state.preview_disabled = true
+    state.preview_busy = false
+    state.preview_sid = nil
+    state.active_job = nil
+    stop_preview_timer()
+    cleanup_preview_files()
+    if state.busy then
+        set_busy(false, "")
+    end
+end)
 
 mp.register_script_message("ai-sub/settings", open_settings)
 mp.register_script_message("ai-sub/translate", start_translate)

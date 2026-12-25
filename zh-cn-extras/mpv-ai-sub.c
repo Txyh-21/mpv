@@ -86,11 +86,17 @@
 #define IDC_BTN_TRANSLATE    2012
 #define IDC_BTN_SAVE         2013
 #define IDC_BTN_CLOSE        2014
+#define IDC_BTN_TEST         2015
+#define IDC_LBL_TEST_STATUS  2016
+
+#define WM_APP_TEST_DONE     (WM_APP + 10)
 
 /* Win11 Fluent Light Palette */
 #define CLR_BG            RGB(243, 243, 243)
 #define CLR_TEXT          RGB(31, 31, 31)
 #define CLR_TEXT_MUTED    RGB(102, 102, 102)
+#define CLR_OK            RGB(16, 124, 16)
+#define CLR_ERR           RGB(196, 43, 28)
 #define CLR_PRIMARY       RGB(0, 103, 192)
 #define CLR_PRIMARY_HOV   RGB(25, 117, 197)
 #define CLR_PRIMARY_PRS   RGB(0, 90, 158)
@@ -379,15 +385,143 @@ static HWND g_chk_keep_ass = NULL;
 static HWND g_btn_translate = NULL;
 static HWND g_btn_save = NULL;
 static HWND g_btn_close = NULL;
+static HWND g_btn_test = NULL;
+static HWND g_lbl_test_status = NULL;
 
 static BOOL g_key_visible = FALSE;
 static int g_exit_code = 2;
 static int g_selected_sid = 0;
+static BOOL g_testing = FALSE;
+static COLORREF g_test_color = CLR_TEXT_MUTED;
+static volatile LONG g_gui_closing = 0;
 
 static BtnState g_st_translate = { FALSE, FALSE };
 static BtnState g_st_save = { FALSE, FALSE };
 static BtnState g_st_close = { FALSE, FALSE };
 static BtnState g_st_toggle = { FALSE, FALSE };
+static BtnState g_st_test = { FALSE, FALSE };
+
+/* Forward declarations for HTTP helpers used by Test Connection thread */
+static bool build_endpoint_url(const char *base_url, char *out_url, size_t out_size);
+static bool is_local_endpoint(const char *url);
+static bool winhttp_chat_request(const char *endpoint_url,
+                                 const char *api_key,
+                                 bool use_proxy,
+                                 const char *req_json,
+                                 size_t req_len,
+                                 size_t total_entries,
+                                 size_t base_done,
+                                 StrBuf *out_content,
+                                 char *out_finish_reason,
+                                 size_t fr_size,
+                                 char *err_msg,
+                                 size_t err_size);
+
+typedef struct {
+    HWND hwnd;
+    char base_url[512];
+    char api_key[512];
+    char model[128];
+    bool use_proxy;
+} TestApiJob;
+
+typedef struct {
+    bool ok;
+    WCHAR message[512];
+} TestApiResult;
+
+static DWORD WINAPI api_test_thread_proc(LPVOID param)
+{
+    TestApiJob *job = (TestApiJob *)param;
+    TestApiResult *res = (TestApiResult *)calloc(1, sizeof(TestApiResult));
+    if (!job || !res) {
+        free(job);
+        free(res);
+        return 0;
+    }
+
+    char endpoint[640] = {0};
+    char err_msg[512] = {0};
+    if (!build_endpoint_url(job->base_url, endpoint, sizeof(endpoint))) {
+        res->ok = false;
+        wcsncpy(res->message, L"failed（API Base URL 格式无效）", 511);
+    } else if (!job->api_key[0] && !is_local_endpoint(endpoint)) {
+        res->ok = false;
+        wcsncpy(res->message, L"failed（请先填写 API Key）", 511);
+    } else {
+        StrBuf req_json;
+        sb_init(&req_json);
+        StrBuf reply;
+        sb_init(&reply);
+        char finish_reason[64] = {0};
+
+        if (!ai_sub_build_test_request_json(job->model, &req_json)) {
+            res->ok = false;
+            wcsncpy(res->message, L"failed（构造测试请求失败）", 511);
+        } else if (!winhttp_chat_request(endpoint, job->api_key, job->use_proxy,
+                                         req_json.data, req_json.len, 0, 0,
+                                         &reply, finish_reason, sizeof(finish_reason),
+                                         err_msg, sizeof(err_msg))) {
+            res->ok = false;
+            char full[600];
+            snprintf(full, sizeof(full), "failed（%s）", err_msg[0] ? err_msg : "连接失败或无回复");
+            WCHAR *w = utf8_to_wide(full);
+            if (w) {
+                wcsncpy(res->message, w, 511);
+                free(w);
+            } else {
+                wcsncpy(res->message, L"failed", 511);
+            }
+        } else {
+            char trimmed[256] = {0};
+            if (reply.data) {
+                strncpy(trimmed, reply.data, sizeof(trimmed) - 1);
+                trim_utf8(trimmed);
+                for (char *p = trimmed; *p; p++) {
+                    if (*p == '\r' || *p == '\n') *p = ' ';
+                }
+            }
+            if (ai_sub_check_test_reply(trimmed)) {
+                res->ok = true;
+                char ok_buf[360];
+                snprintf(ok_buf, sizeof(ok_buf), "连接成功（AI 回复：%s）", trimmed);
+                WCHAR *w = utf8_to_wide(ok_buf);
+                if (w) {
+                    wcsncpy(res->message, w, 511);
+                    free(w);
+                } else {
+                    wcsncpy(res->message, L"连接成功 (success)", 511);
+                }
+            } else {
+                res->ok = false;
+                char fail_buf[360];
+                if (trimmed[0])
+                    snprintf(fail_buf, sizeof(fail_buf), "failed（AI 回复：%s）", trimmed);
+                else
+                    snprintf(fail_buf, sizeof(fail_buf), "failed（AI 无回复）");
+                WCHAR *w = utf8_to_wide(fail_buf);
+                if (w) {
+                    wcsncpy(res->message, w, 511);
+                    free(w);
+                } else {
+                    wcsncpy(res->message, L"failed", 511);
+                }
+            }
+        }
+        sb_free(&req_json);
+        sb_free(&reply);
+    }
+
+    HWND target = job->hwnd;
+    free(job);
+    if (InterlockedCompareExchange(&g_gui_closing, 0, 0) == 0 && IsWindow(target)) {
+        if (!PostMessageW(target, WM_APP_TEST_DONE, 0, (LPARAM)res))
+            free(res);
+    } else {
+        free(res);
+    }
+    return 0;
+}
 
 static int dpi_scale(int px)
 {
@@ -448,6 +582,7 @@ static BtnState *btn_state_for_id(int id)
     case IDC_BTN_SAVE:       return &g_st_save;
     case IDC_BTN_CLOSE:      return &g_st_close;
     case IDC_BTN_TOGGLE_KEY: return &g_st_toggle;
+    case IDC_BTN_TEST:       return &g_st_test;
     default:                 return NULL;
     }
 }
@@ -758,10 +893,24 @@ static LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 
         /* Hint */
         add_label(hwnd, L"说明：简繁中文互转自动使用本地 OpenCC 词库，不消耗 API；所有选项自动全局记住。",
-                  lx, y, 492, 22, g_font_small);
-        y += 34;
+                  lx, y, 492, 20, g_font_small);
+        y += 24;
+
+        /* API Test Status */
+        g_lbl_test_status = CreateWindowExW(0, L"STATIC", L"",
+                                            WS_CHILD | WS_VISIBLE | SS_LEFT | SS_ENDELLIPSIS,
+                                            dpi_scale(lx), dpi_scale(y), dpi_scale(492), dpi_scale(22),
+                                            hwnd, (HMENU)(intptr_t)IDC_LBL_TEST_STATUS, GetModuleHandleW(NULL), NULL);
+        SendMessageW(g_lbl_test_status, WM_SETFONT, (WPARAM)g_font_small, TRUE);
+        y += 30;
 
         /* Bottom buttons */
+        g_btn_test = CreateWindowExW(0, L"BUTTON", L"测试连接",
+                                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+                                     dpi_scale(lx), dpi_scale(y), dpi_scale(96), dpi_scale(34),
+                                     hwnd, (HMENU)(intptr_t)IDC_BTN_TEST, GetModuleHandleW(NULL), NULL);
+        SetWindowSubclass(g_btn_test, modern_btn_subclass, 1, (DWORD_PTR)&g_st_test);
+
         g_btn_translate = CreateWindowExW(0, L"BUTTON", L"保存并翻译",
                                           WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
                                           dpi_scale(224), dpi_scale(y), dpi_scale(116), dpi_scale(34),
@@ -787,8 +936,12 @@ static LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
     case WM_CTLCOLORSTATIC:
     case WM_CTLCOLORBTN: {
         HDC hdc = (HDC)wParam;
+        HWND ctl = (HWND)lParam;
         SetBkColor(hdc, CLR_BG);
-        SetTextColor(hdc, CLR_TEXT);
+        if (ctl == g_lbl_test_status)
+            SetTextColor(hdc, g_test_color);
+        else
+            SetTextColor(hdc, CLR_TEXT);
         return (LRESULT)g_bg_brush;
     }
 
@@ -799,6 +952,21 @@ static LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
             return TRUE;
         }
         break;
+    }
+
+    case WM_APP_TEST_DONE: {
+        TestApiResult *res = (TestApiResult *)lParam;
+        g_testing = FALSE;
+        EnableWindow(g_btn_test, TRUE);
+        SetWindowTextW(g_btn_test, L"测试连接");
+        InvalidateRect(g_btn_test, NULL, FALSE);
+        if (res) {
+            g_test_color = res->ok ? CLR_OK : CLR_ERR;
+            SetWindowTextW(g_lbl_test_status, res->message);
+            InvalidateRect(g_lbl_test_status, NULL, TRUE);
+            free(res);
+        }
+        return 0;
     }
 
     case WM_COMMAND: {
@@ -813,6 +981,43 @@ static LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
             SendMessageW(g_edt_api_key, EM_SETPASSWORDCHAR, g_key_visible ? 0 : (WPARAM)L'●', 0);
             SetWindowTextW(g_btn_toggle_key, g_key_visible ? L"隐藏" : L"显示");
             InvalidateRect(g_edt_api_key, NULL, TRUE);
+            return 0;
+        }
+        if (id == IDC_BTN_TEST && code == BN_CLICKED) {
+            if (g_testing)
+                return 0;
+            TestApiJob *job = (TestApiJob *)calloc(1, sizeof(TestApiJob));
+            if (!job)
+                return 0;
+            job->hwnd = hwnd;
+            get_edit_utf8(g_edt_base_url, job->base_url, sizeof(job->base_url));
+            if (!job->base_url[0])
+                strcpy(job->base_url, "https://api.openai.com/v1");
+            get_edit_utf8(g_edt_api_key, job->api_key, sizeof(job->api_key));
+            get_edit_utf8(g_edt_model, job->model, sizeof(job->model));
+            if (!job->model[0])
+                strcpy(job->model, "gpt-4o-mini");
+            job->use_proxy = (SendMessageW(g_chk_proxy, BM_GETCHECK, 0, 0) == BST_CHECKED);
+
+            g_testing = TRUE;
+            g_test_color = CLR_TEXT_MUTED;
+            EnableWindow(g_btn_test, FALSE);
+            SetWindowTextW(g_btn_test, L"测试中...");
+            SetWindowTextW(g_lbl_test_status, L"正在发送测试请求 (please answer success)...");
+            InvalidateRect(g_btn_test, NULL, FALSE);
+            InvalidateRect(g_lbl_test_status, NULL, TRUE);
+
+            HANDLE hThread = CreateThread(NULL, 0, api_test_thread_proc, job, 0, NULL);
+            if (hThread) {
+                CloseHandle(hThread);
+            } else {
+                free(job);
+                g_testing = FALSE;
+                EnableWindow(g_btn_test, TRUE);
+                SetWindowTextW(g_btn_test, L"测试连接");
+                g_test_color = CLR_ERR;
+                SetWindowTextW(g_lbl_test_status, L"failed（创建测试线程失败）");
+            }
             return 0;
         }
         if (id == IDC_BTN_TRANSLATE && code == BN_CLICKED) {
@@ -841,6 +1046,7 @@ static LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
         return 0;
 
     case WM_DESTROY:
+        InterlockedExchange(&g_gui_closing, 1);
         if (g_bg_brush) DeleteObject(g_bg_brush);
         if (g_font_ui) DeleteObject(g_font_ui);
         if (g_font_small) DeleteObject(g_font_small);
@@ -878,7 +1084,7 @@ static int run_gui_mode(const WCHAR *config_w, const WCHAR *tracks_w)
 
     g_dpi = query_window_dpi(NULL);
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
-    RECT rc = { 0, 0, dpi_scale(544), dpi_scale(476) };
+    RECT rc = { 0, 0, dpi_scale(544), dpi_scale(506) };
     AdjustWindowRectEx(&rc, style, FALSE, 0);
     int win_w = rc.right - rc.left;
     int win_h = rc.bottom - rc.top;
@@ -1408,9 +1614,37 @@ static bool try_local_opencc(SubDoc *doc, const char *target_lang, const char *d
  * Translate Mode Entry
  * ========================================================================== */
 
+static void save_preview_cache_wide(const WCHAR *cache_w, const SubDoc *doc)
+{
+    if (!cache_w || !cache_w[0] || !doc)
+        return;
+    ensure_parent_dir_wide(cache_w);
+    FILE *fp = _wfopen(cache_w, L"wb");
+    if (!fp)
+        return;
+    for (size_t i = 0; i < doc->count; i++) {
+        const char *t = doc->entries[i].trans_text;
+        if (!t || !t[0])
+            continue;
+        fprintf(fp, "[%d] ", doc->entries[i].id);
+        for (const char *p = t; *p; p++) {
+            if (*p == '\r')
+                continue;
+            if (*p == '\n')
+                fputs("\\n", fp);
+            else
+                fputc(*p, fp);
+        }
+        fputc('\n', fp);
+    }
+    fclose(fp);
+}
+
 static int run_translate_mode(const WCHAR *config_w, const WCHAR *input_w,
                               const WCHAR *output_w, const WCHAR *title_w,
-                              const WCHAR *dict_dir_w)
+                              const WCHAR *dict_dir_w,
+                              bool window_mode, int64_t window_ms, int window_radius,
+                              const WCHAR *cache_w)
 {
     char *cfg_u8 = wide_to_utf8(config_w);
     char *in_u8 = wide_to_utf8(input_w);
@@ -1449,8 +1683,28 @@ static int run_translate_mode(const WCHAR *config_w, const WCHAR *input_w,
     ensure_parent_dir_wide(output_w);
 
     /* 1. Fast local OpenCC path for Simplified <-> Traditional Chinese (ZERO API calls) */
+    if (window_mode) {
+        bool want_sc = is_target_simplified(target_lang);
+        bool want_tc = is_target_traditional(target_lang);
+        ZhScript src_script = ai_sub_detect_zh_script(&doc);
+        if ((want_sc || want_tc) &&
+            (src_script == ZH_SCRIPT_SIMPLIFIED || src_script == ZH_SCRIPT_TRADITIONAL)) {
+            write_stdout_utf8("LOCAL_FAST\n");
+            sub_doc_free(&doc);
+            free(cfg_u8); free(in_u8); free(out_u8); free(title_u8); free(dict_u8);
+            return 0;
+        }
+        if (doc.count <= 15) {
+            write_stdout_utf8("SKIP_SHORT\n");
+            sub_doc_free(&doc);
+            free(cfg_u8); free(in_u8); free(out_u8); free(title_u8); free(dict_u8);
+            return 0;
+        }
+    }
+
     char err_msg[512] = {0};
-    if (try_local_opencc(&doc, target_lang, dict_u8 ? dict_u8 : "", out_u8,
+    if (!window_mode &&
+        try_local_opencc(&doc, target_lang, dict_u8 ? dict_u8 : "", out_u8,
                          bilingual, cfg.preserve_ass_styles, err_msg, sizeof(err_msg))) {
         sub_doc_free(&doc);
         int rc = 0;
@@ -1466,7 +1720,7 @@ static int run_translate_mode(const WCHAR *config_w, const WCHAR *input_w,
         return rc;
     }
 
-    /* 2. OpenAI-compatible full-subtitle single-pass API path */
+    /* 2. OpenAI-compatible API endpoint & key check */
     char endpoint[640] = {0};
     if (!build_endpoint_url(cfg.api_base_url, endpoint, sizeof(endpoint))) {
         emit_error("API Base URL 无效");
@@ -1482,6 +1736,91 @@ static int run_translate_mode(const WCHAR *config_w, const WCHAR *input_w,
         return 3;
     }
 
+    /* 2a. Fast Preview Window Mode: translate [center - radius, center + radius] around playback position */
+    if (window_mode) {
+        if (cache_w && cache_w[0]) {
+            size_t clen = 0;
+            char *cbuf = read_file_wide(cache_w, &clen);
+            if (cbuf && clen > 0)
+                ai_sub_apply_numbered_translations(&doc, cbuf);
+            free(cbuf);
+        }
+
+        size_t rad = window_radius > 0 ? (size_t)window_radius : 5;
+        size_t center = ai_sub_find_index_at_time(&doc, window_ms);
+        size_t lo = center >= rad ? center - rad : 0;
+        size_t hi = center + rad + 1;
+        if (hi > doc.count)
+            hi = doc.count;
+
+        bool need_api = false;
+        for (size_t i = lo; i < hi; i++) {
+            if (!doc.entries[i].trans_text || !doc.entries[i].trans_text[0]) {
+                need_api = true;
+                break;
+            }
+        }
+
+        if (need_api) {
+            StrBuf req_json;
+            sb_init(&req_json);
+            if (!ai_sub_build_request_json(&doc, lo, hi,
+                                           title_u8 ? title_u8 : "",
+                                           target_lang, cfg.model,
+                                           true, 0, &req_json)) {
+                sb_free(&req_json);
+                emit_error("构造预览翻译请求失败");
+                sub_doc_free(&doc);
+                free(cfg_u8); free(in_u8); free(out_u8); free(title_u8); free(dict_u8);
+                return 1;
+            }
+
+            StrBuf ai_content;
+            sb_init(&ai_content);
+            char finish_reason[64] = {0};
+            err_msg[0] = '\0';
+            bool ok = winhttp_chat_request(endpoint, cfg.api_key, cfg.use_proxy,
+                                           req_json.data, req_json.len,
+                                           hi - lo, 0,
+                                           &ai_content, finish_reason, sizeof(finish_reason),
+                                           err_msg, sizeof(err_msg));
+            sb_free(&req_json);
+
+            if (!ok) {
+                sb_free(&ai_content);
+                emit_error(err_msg[0] ? err_msg : "预览翻译请求失败");
+                sub_doc_free(&doc);
+                free(cfg_u8); free(in_u8); free(out_u8); free(title_u8); free(dict_u8);
+                return 1;
+            }
+
+            ai_sub_apply_numbered_translations(&doc, ai_content.data);
+            sb_free(&ai_content);
+
+            if (cache_w && cache_w[0])
+                save_preview_cache_wide(cache_w, &doc);
+        }
+
+        if (!sub_doc_write(&doc, out_u8, bilingual, cfg.preserve_ass_styles)) {
+            emit_error("写入预览字幕文件失败");
+            sub_doc_free(&doc);
+            free(cfg_u8); free(in_u8); free(out_u8); free(title_u8); free(dict_u8);
+            return 1;
+        }
+
+        int64_t cov_start = doc.entries[lo].start_ms;
+        int64_t cov_end = doc.entries[hi - 1].end_ms;
+        char preview_line[MAX_PATH * 4 + 96];
+        snprintf(preview_line, sizeof(preview_line), "PREVIEW\t%s\t%lld\t%lld\n",
+                 out_u8, (long long)cov_start, (long long)cov_end);
+        write_stdout_utf8(preview_line);
+
+        sub_doc_free(&doc);
+        free(cfg_u8); free(in_u8); free(out_u8); free(title_u8); free(dict_u8);
+        return 0;
+    }
+
+    /* 2b. Full-subtitle single-pass context translation */
     emit_progress(5, "正在发送整份字幕至 AI 翻译...");
 
     size_t start_idx = 0;
@@ -1567,12 +1906,16 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmdLine, int nCmdSh
 
     bool mode_gui = false;
     bool mode_translate = false;
+    bool window_mode = false;
+    int64_t window_ms = 0;
+    int window_radius = 5;
     const WCHAR *config_w = NULL;
     const WCHAR *tracks_w = NULL;
     const WCHAR *input_w = NULL;
     const WCHAR *output_w = NULL;
     const WCHAR *title_w = NULL;
     const WCHAR *dict_dir_w = NULL;
+    const WCHAR *cache_w = NULL;
 
     for (int i = 1; i < argc; i++) {
         if (wcscmp(argv[i], L"--gui") == 0) {
@@ -1591,6 +1934,13 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmdLine, int nCmdSh
             title_w = argv[++i];
         } else if (wcscmp(argv[i], L"--dict-dir") == 0 && i + 1 < argc) {
             dict_dir_w = argv[++i];
+        } else if (wcscmp(argv[i], L"--window-ms") == 0 && i + 1 < argc) {
+            window_mode = true;
+            window_ms = _wcstoi64(argv[++i], NULL, 10);
+        } else if (wcscmp(argv[i], L"--window-radius") == 0 && i + 1 < argc) {
+            window_radius = _wtoi(argv[++i]);
+        } else if (wcscmp(argv[i], L"--cache") == 0 && i + 1 < argc) {
+            cache_w = argv[++i];
         }
     }
 
@@ -1598,7 +1948,8 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmdLine, int nCmdSh
     if (mode_gui && config_w) {
         rc = run_gui_mode(config_w, tracks_w);
     } else if (mode_translate && config_w && input_w && output_w) {
-        rc = run_translate_mode(config_w, input_w, output_w, title_w, dict_dir_w);
+        rc = run_translate_mode(config_w, input_w, output_w, title_w, dict_dir_w,
+                                window_mode, window_ms, window_radius, cache_w);
     } else {
         emit_error("用法错误：需要 --gui 或 --translate 参数");
     }

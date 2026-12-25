@@ -181,6 +181,7 @@ sources = files(
     'player/screenshot.c',
     'player/scripting.c',
     'player/sub.c',
+    'player/sub_export.c',
     'player/video.c',
 
     ## clipboard

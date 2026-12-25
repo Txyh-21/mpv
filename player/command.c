@@ -74,6 +74,7 @@
 #include "video/out/bitmap_packer.h"
 #include "options/path.h"
 #include "screenshot.h"
+#include "sub_export.h"
 #include "misc/dispatch.h"
 #include "misc/language.h"
 #include "misc/node.h"
@@ -6914,6 +6915,37 @@ static void cmd_track_reload(void *p)
     print_track_list(mpctx, "Reloaded:");
 }
 
+static void cmd_export_subtitle(void *p)
+{
+    struct mp_cmd_ctx *cmd = p;
+    struct MPContext *mpctx = cmd->mpctx;
+    int sid = cmd->args[0].v.i;
+    const char *raw_out = cmd->args[1].v.s;
+
+    if (!mpctx->playback_initialized || !mpctx->filename || !raw_out || !raw_out[0]) {
+        cmd->success = false;
+        return;
+    }
+
+    struct track *t = mp_track_by_tid(mpctx, STREAM_SUB, sid);
+    if (!t || t->is_external || t->ff_index < 0) {
+        cmd->success = false;
+        return;
+    }
+
+    char *src_file = mp_get_user_path(NULL, mpctx->global, mpctx->filename);
+    char *out_file = mp_get_user_path(NULL, mpctx->global, raw_out);
+    int ff_index = t->ff_index;
+
+    mp_core_unlock(mpctx);
+    bool ok = mp_export_embedded_subtitle(mpctx, src_file, ff_index, out_file);
+    mp_core_lock(mpctx);
+
+    talloc_free(src_file);
+    talloc_free(out_file);
+    cmd->success = ok;
+}
+
 static void cmd_rescan_external_files(void *p)
 {
     struct mp_cmd_ctx *cmd = p;
@@ -7865,6 +7897,12 @@ const struct mp_cmd_def mp_cmds[] = {
         .spawn_thread = true,
         .can_abort = true,
         .abort_on_playback_end = true,
+    },
+    { "export-subtitle", cmd_export_subtitle, {
+            {"id", OPT_INT(v.i)},
+            {"output", OPT_STRING(v.s)},
+        },
+        .spawn_thread = true,
     },
     { "audio-reload", cmd_track_reload, { {"id", OPT_INT(v.i), OPTDEF_INT(-1)} },
         .priv = &(const int){STREAM_AUDIO},

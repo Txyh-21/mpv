@@ -111,6 +111,8 @@ local has_completions
 
 local selectable_items
 local selectable_items_lower
+local selectable_item_actions
+local hovered_action_match
 local matches = {}
 local matches_query = { needle = "" }
 local focused_match = 1
@@ -355,10 +357,16 @@ local function calculate_max_item_width()
         longest_item = longest_item .. ("0"):rep(digits) .. "/" .. ("0"):rep(digits)
     end
     local longest_item_width = utils.terminal_display_width(longest_item)
-    for _, item in pairs(selectable_items) do
-        local item_width = utils.terminal_display_width(item)
+    for i, item in pairs(selectable_items) do
+        local measured = item
+        local action_icon = selectable_item_actions and
+                            (selectable_item_actions[i] or selectable_item_actions[tostring(i)])
+        if action_icon and action_icon ~= "" then
+            measured = item .. "    " .. action_icon
+        end
+        local item_width = utils.terminal_display_width(measured)
         if item_width > longest_item_width then
-            longest_item = item
+            longest_item = measured
             longest_item_width = item_width
         end
     end
@@ -904,6 +912,29 @@ render = function()
         ass:pos(x - horizontal_offset, item_y)
         ass:append(style .. item)
 
+        local match_idx = first_match_to_print - 1 + i
+        local orig_idx = matches[match_idx]
+        local action_icon = selectable_item_actions and
+                            (selectable_item_actions[orig_idx] or selectable_item_actions[tostring(orig_idx)])
+        if action_icon and action_icon ~= "" then
+            local action_color
+            if match_idx == hovered_action_match then
+                action_color = "{\\1c&HFF9900&}"
+            elseif match_idx == focused_match then
+                action_color = "{\\1c&H" .. color_option_to_ass(opts.focused_color) .. "&}"
+            else
+                action_color = "{\\1c&HCCCCCC&}"
+            end
+            ass:new_event()
+            ass:an(6)
+            ass:pos(x + max_item_width, item_y)
+            ass:append("{\\r" ..
+                       (font and "\\fn" .. font or "") ..
+                       "\\fs" .. math.floor(opts.font_size * 1.1 + 0.5) ..
+                       "\\bord0\\blur0\\4a&Hff&}" ..
+                       action_color .. ass_escape(action_icon))
+        end
+
         item_positions[#item_positions + 1] =
             { item_y - line_height / 2, item_y + line_height / 2 }
     end
@@ -1278,6 +1309,17 @@ local function submit()
     end
 end
 
+local function get_item_action(match_idx)
+    if not selectable_item_actions or not match_idx then
+        return nil
+    end
+    local orig_idx = matches[match_idx]
+    if not orig_idx then
+        return nil
+    end
+    return selectable_item_actions[orig_idx] or selectable_item_actions[tostring(orig_idx)]
+end
+
 local function determine_hovered_item()
     local osd_w, _ = get_scaled_osd_dimensions()
     local scale = scale_factor()
@@ -1288,30 +1330,47 @@ local function determine_hovered_item()
                     - opts.padding
 
     if mouse_x < item_x0 or mouse_x > item_x0 + max_item_width + opts.padding * 2 then
-        return
+        return nil, false
     end
+
+    local line_height = get_line_height()
+    local action_x0 = item_x0 + opts.padding + max_item_width - line_height * 1.6
 
     for i, positions in ipairs(item_positions) do
         if mouse_y >= positions[1] and mouse_y <= positions[2] then
-            return first_match_to_print - 1 + i
+            local match_idx = first_match_to_print - 1 + i
+            local has_action = get_item_action(match_idx) ~= nil
+            local is_action = has_action and mouse_x >= action_x0
+            return match_idx, is_action
         end
     end
+    return nil, false
 end
 
 local function bind_mouse()
     mp.add_forced_key_binding("MOUSE_MOVE", "_console_mouse_move", function()
-        local item = determine_hovered_item()
-        if item and item ~= focused_match then
-            focused_match = item
+        local item, is_action = determine_hovered_item()
+        local new_action_match = is_action and item or nil
+        if (item and item ~= focused_match) or new_action_match ~= hovered_action_match then
+            if item then
+                focused_match = item
+            end
+            hovered_action_match = new_action_match
             render()
         end
     end)
 
     mp.add_forced_key_binding("MBTN_LEFT", "_console_mbtn_left", function()
-        local item = determine_hovered_item()
+        local item, is_action = determine_hovered_item()
         if item then
             focused_match = item
-            submit()
+            if is_action and selectable_items and #matches > 0 then
+                mp.commandv("script-message-to", input_caller, input_caller_handler, "action",
+                            utils.format_json({matches[focused_match]}))
+                set_active(false)
+            else
+                submit()
+            end
         else
             set_active(false)
         end
@@ -1936,6 +1995,8 @@ mp.register_script_message("get-input", function (args)
 
         selectable_items = {}
         selectable_items_lower = {}
+        selectable_item_actions = type(args.item_actions) == "table" and args.item_actions or nil
+        hovered_action_match = nil
         horizontal_offset = 0
 
         -- Limit the number of characters to prevent libass from freezing mpv.
@@ -1961,6 +2022,8 @@ mp.register_script_message("get-input", function (args)
         cancel_filter()
         selectable_items = nil
         selectable_items_lower = nil
+        selectable_item_actions = nil
+        hovered_action_match = nil
         unbind_mouse()
         id = args.id or input_caller .. args.prompt
         log_offset = 0

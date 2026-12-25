@@ -251,8 +251,58 @@ end
 
 mp.add_key_binding(nil, "select-sid", function (t)
     if t.event == "up" or t.event == "repeat" then return end
-    select_track("sid", "sub", "选择字幕：", "没有可用的字幕。",
-                 t.arg == "keep-open")
+    local keep_open = t.arg == "keep-open"
+    local function open(default_item)
+        local tracks = {}
+        local items = {}
+        local track_id = mp.get_property_native("sid")
+
+        local busy = mp.get_property_bool("user-data/ai-sub/busy", false)
+        local status = mp.get_property("user-data/ai-sub/status") or ""
+        local ai_label = "AI 字幕翻译"
+        if busy then
+            ai_label = status ~= "" and ("AI 字幕翻译（" .. status .. "）") or "AI 字幕翻译（翻译中...）"
+        end
+        items[1] = ai_label
+
+        for _, track in ipairs(mp.get_property_native("track-list")) do
+            if track.type == "sub" then
+                tracks[#tracks + 1] = track
+                items[#items + 1] = format_track(track)
+
+                if not default_item and track.id == track_id then
+                    default_item = #items
+                end
+            end
+        end
+
+        input.select({
+            prompt = "选择字幕：",
+            items = items,
+            item_actions = { ["1"] = "⚙" },
+            default_item = default_item or 1,
+            keep_open = keep_open,
+            submit = function (id)
+                if id == 1 then
+                    mp.commandv("script-message", "ai-sub/translate")
+                    return
+                end
+                local track = tracks[id - 1]
+                if track then
+                    mp.set_property("sid", track.selected and "no" or track.id)
+                end
+                if keep_open then
+                    open(id)
+                end
+            end,
+            action = function (id)
+                if id == 1 then
+                    mp.commandv("script-message", "ai-sub/settings")
+                end
+            end,
+        })
+    end
+    open()
 end, { complex = true })
 
 mp.add_key_binding(nil, "select-secondary-sid", function (t)

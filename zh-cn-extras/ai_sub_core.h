@@ -43,6 +43,7 @@ typedef struct {
     char api_base_url[512];     /* e.g. "https://api.openai.com/v1" */
     char api_key[512];
     char model[128];            /* e.g. "gpt-4o-mini" */
+    char reasoning_effort[32];  /* "auto" (omit), "none" (off), "low", "medium", "high" */
     bool use_proxy;
     bool save_next_to_video;    /* default false: save in temp cache dir */
     bool preserve_ass_styles;   /* default true */
@@ -91,12 +92,13 @@ bool ai_sub_build_request_json(const SubDoc *doc,
                                const char *video_title,
                                const char *target_lang,
                                const char *model,
+                               const char *reasoning_effort,
                                bool stream,
                                size_t context_count,
                                StrBuf *out_json);
 
 /* Build connection test request ("please answer success") and validate AI reply */
-bool ai_sub_build_test_request_json(const char *model, StrBuf *out_json);
+bool ai_sub_build_test_request_json(const char *model, const char *reasoning_effort, StrBuf *out_json);
 bool ai_sub_check_test_reply(const char *reply);
 
 /* Parse "[1] text..." numbered lines into doc->entries[i].trans_text.

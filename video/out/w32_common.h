@@ -35,5 +35,6 @@ void vo_w32_swapchain(struct vo *vo, void *swapchain);
 bool vo_w32_composition_size(struct vo *vo);
 void vo_w32_run_on_thread(struct vo *vo, void (*cb)(void *ctx), void *ctx);
 void vo_w32_set_transparency(struct vo *vo, bool enable);
+bool vo_w32_is_moving(struct vo *vo);
 
 #endif /* MPLAYER_W32_COMMON_H */

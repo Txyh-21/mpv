@@ -12,6 +12,10 @@
 local mp = require "mp"
 local msg = require "mp.msg"
 
+package.path = mp.command_native({"expand-path", "~~/script-modules/?.lua"}) .. ";" .. package.path
+local common = require "zh_common"
+local BITMAP_CODECS = common.BITMAP_CODECS
+
 -- 严格仅出现在简体中文中的高频字（排除简繁同形字，并标记日语常用新字体避免将纯日语字幕误判为简中）
 local SC_PURE_SET = {}
 do
@@ -52,7 +56,6 @@ do
         ["终"]=true, ["争"]=true, ["点"]=true, ["发"]=true, ["体"]=true,
         ["变"]=true, ["觉"]=true, ["乐"]=true, ["处"]=true, ["证"]=true,
         ["验"]=true, ["择"]=true, ["译"]=true, ["仅"]=true, ["钱"]=true,
-        ["辞"]=true, ["装"]=true, ["数"]=true, ["条"]=true, ["残"]=true,
     }
     for _, ch in ipairs(strictly_sc) do
         SC_PURE_SET[ch] = jp_shared[ch] and 1 or 2 -- 2 = 纯中文简体独有，1 = 简体/日文共享
@@ -101,13 +104,6 @@ local TEXT_CODECS = {
     jacosub = 16,
     sami = 16,
     lrc = 14,
-}
-
-local BITMAP_CODECS = {
-    hdmv_pgs_subtitle = true,
-    dvd_subtitle = true,
-    dvb_subtitle = true,
-    xsub = true,
 }
 
 local function encode_utf8(cp)
@@ -579,12 +575,12 @@ local function choose_best_subtitle()
     end
 
     local scored = {}
-    local ambiguous_embedded = {}
+    local has_ambiguous_embedded = false
 
     for _, t in ipairs(sub_tracks) do
-        local content_kind, content_conf = "unknown", 0
+        local content_kind = "unknown"
         if t.external and t["external-filename"] then
-            content_kind, content_conf = inspect_external_file(t["external-filename"])
+            content_kind = inspect_external_file(t["external-filename"])
         end
 
         local meta_kind = classify_metadata(t)
@@ -616,22 +612,23 @@ local function choose_best_subtitle()
         end
 
         -- 避免优先选中仅屏幕字/歌词/强制字幕
-        if is_signs_or_forced(t) then
+        local signs_or_forced = is_signs_or_forced(t)
+        if signs_or_forced then
             score = score - 120
         end
 
-        local entry = {
+        local text_track = is_text_track(t)
+        scored[#scored + 1] = {
             track = t,
             id = t.id,
             score = score,
             kind = kind,
-            verified = is_content_verified,
-            text_track = is_text_track(t),
+            text_track = text_track,
+            signs_or_forced = signs_or_forced,
         }
-        scored[#scored + 1] = entry
 
-        if not t.external and entry.text_track and (kind == "chinese_ambiguous" or kind == "unknown") and not is_signs_or_forced(t) then
-            ambiguous_embedded[#ambiguous_embedded + 1] = entry
+        if not t.external and text_track and (kind == "chinese_ambiguous" or kind == "unknown") and not signs_or_forced then
+            has_ambiguous_embedded = true
         end
     end
 
@@ -656,13 +653,13 @@ local function choose_best_subtitle()
     end
 
     -- 若尚未锁定明确简体中文，且存在多条或模糊的内封文本字幕，则开启实时解码内容探测
-    if best.kind ~= "simplified" and #ambiguous_embedded >= 1 then
+    if best.kind ~= "simplified" and has_ambiguous_embedded then
         -- 若仅有 1 条轨道且没有别的候选，无需切换探测
         local probe_list = {}
         for _, e in ipairs(scored) do
             if not e.track.external and e.text_track and
                (e.kind == "chinese_ambiguous" or e.kind == "unknown" or e.kind == "traditional") and
-               not is_signs_or_forced(e.track) then
+               not e.signs_or_forced then
                 probe_list[#probe_list + 1] = e
             end
         end

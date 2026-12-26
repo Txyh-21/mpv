@@ -32,7 +32,11 @@ static void format_ass_time(int64_t ms, char *buf, size_t size)
              h, m, s, cs);
 }
 
-static bool write_default_ass_header(FILE *fp)
+static const char kEventsHeader[] =
+    "\n[Events]\n"
+    "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n";
+
+static void write_default_ass_header(FILE *fp)
 {
     static const char header[] =
         "[Script Info]\n"
@@ -43,22 +47,23 @@ static bool write_default_ass_header(FILE *fp)
         "\n"
         "[V4+ Styles]\n"
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
-        "Style: Default,Microsoft YaHei,54,&H00FFFFFF,&H000000FF,&H00000000,&H64000000,0,0,0,0,100,100,0,0,1,2,1,2,30,30,36,1\n"
-        "\n"
-        "[Events]\n"
-        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n";
-    return fwrite(header, 1, sizeof(header) - 1, fp) == sizeof(header) - 1;
+        "Style: Default,Microsoft YaHei,54,&H00FFFFFF,&H000000FF,&H00000000,&H64000000,0,0,0,0,100,100,0,0,1,2,1,2,30,30,36,1\n";
+    fwrite(header, 1, sizeof(header) - 1, fp);
+    fwrite(kEventsHeader, 1, sizeof(kEventsHeader) - 1, fp);
 }
 
-static void write_ass_dialogue_line(FILE *fp, int64_t start_ms, int64_t end_ms,
-                                    const char *rect_ass)
+static void write_default_dialogue_line(FILE *fp, const char *start_str,
+                                        const char *end_str, const char *text)
+{
+    fprintf(fp, "Dialogue: 0,%s,%s,Default,,0,0,0,,%s\n",
+            start_str, end_str, text);
+}
+
+static void write_ass_dialogue_line(FILE *fp, const char *start_str,
+                                    const char *end_str, const char *rect_ass)
 {
     if (!rect_ass || !rect_ass[0])
         return;
-
-    char start_str[32], end_str[32];
-    format_ass_time(start_ms, start_str, sizeof(start_str));
-    format_ass_time(end_ms, end_str, sizeof(end_str));
 
     // FFmpeg's decoded ASS rect string starts with:
     //   ReadOrder,Layer,Style,Name,MarginL,MarginR,MarginV,Effect,Text
@@ -66,24 +71,18 @@ static void write_ass_dialogue_line(FILE *fp, int64_t start_ms, int64_t end_ms,
     if (strncmp(rect_ass, "Dialogue:", 9) == 0) {
         fprintf(fp, "%s", rect_ass);
         size_t len = strlen(rect_ass);
-        if (len == 0 || rect_ass[len - 1] != '\n')
+        if (rect_ass[len - 1] != '\n')
             fputc('\n', fp);
         return;
     }
 
     const char *p = strchr(rect_ass, ','); // skip ReadOrder
-    if (!p) {
-        fprintf(fp, "Dialogue: 0,%s,%s,Default,,0,0,0,,%s\n",
-                start_str, end_str, rect_ass);
+    const char *after_layer = p ? strchr(p + 1, ',') : NULL;
+    if (!after_layer) {
+        write_default_dialogue_line(fp, start_str, end_str, p ? p + 1 : rect_ass);
         return;
     }
     p++; // now at Layer,...
-    const char *after_layer = strchr(p, ',');
-    if (!after_layer) {
-        fprintf(fp, "Dialogue: 0,%s,%s,Default,,0,0,0,,%s\n",
-                start_str, end_str, p);
-        return;
-    }
 
     int layer_len = (int)(after_layer - p);
     const char *rest = after_layer + 1; // Style,Name,MarginL,MarginR,MarginV,Effect,Text
@@ -170,12 +169,8 @@ bool mp_export_embedded_subtitle(struct MPContext *mpctx, const char *filename,
         if (dec->subtitle_header[dec->subtitle_header_size - 1] != '\n')
             fputc('\n', fp);
         // Ensure [Events] header is present
-        if (!strstr((const char *)dec->subtitle_header, "[Events]")) {
-            static const char events_hdr[] =
-                "\n[Events]\n"
-                "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n";
-            fwrite(events_hdr, 1, sizeof(events_hdr) - 1, fp);
-        }
+        if (!strstr((const char *)dec->subtitle_header, "[Events]"))
+            fwrite(kEventsHeader, 1, sizeof(kEventsHeader) - 1, fp);
     } else {
         write_default_ass_header(fp);
     }
@@ -211,17 +206,17 @@ bool mp_export_embedded_subtitle(struct MPContext *mpctx, const char *filename,
                 }
             }
 
+            char start_str[32], end_str[32];
+            format_ass_time(start_ms, start_str, sizeof(start_str));
+            format_ass_time(end_ms, end_str, sizeof(end_str));
+
             for (unsigned i = 0; i < sub.num_rects; i++) {
                 AVSubtitleRect *rect = sub.rects[i];
                 if (rect->type == SUBTITLE_ASS && rect->ass && rect->ass[0]) {
-                    write_ass_dialogue_line(fp, start_ms, end_ms, rect->ass);
+                    write_ass_dialogue_line(fp, start_str, end_str, rect->ass);
                     exported_lines++;
                 } else if (rect->type == SUBTITLE_TEXT && rect->text && rect->text[0]) {
-                    char start_str[32], end_str[32];
-                    format_ass_time(start_ms, start_str, sizeof(start_str));
-                    format_ass_time(end_ms, end_str, sizeof(end_str));
-                    fprintf(fp, "Dialogue: 0,%s,%s,Default,,0,0,0,,%s\n",
-                            start_str, end_str, rect->text);
+                    write_default_dialogue_line(fp, start_str, end_str, rect->text);
                     exported_lines++;
                 }
             }

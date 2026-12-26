@@ -52,23 +52,41 @@ jobs:
         id: build
         run: |
           CACHE_TAR=".deps-cache/ffbuild-extra.tar.gz"
+          SKIP_DEPS=0
           if [[ "${{ steps.deps-cache.outputs.cache-hit }}" == "true" && -f "${CACHE_TAR}" ]]; then
             echo "Cache hit! Restoring prebuilt third-party dependencies to ${FFBUILD_PREFIX}..."
             tar -xzf "${CACHE_TAR}" -C /
-            python3 -c '
-          src = open("ci/build-mingw64-full.sh").read()
-          m1 = "group \"Building FFmpeg\""
-          m2 = "group \"Building mpv\""
-          assert m1 in src and m2 in src, "Expected markers not found in ci/build-mingw64-full.sh"
-          out = src[:src.index(m1)] + "\n# [cached] skipped third-party dependency builds\n\n" + src[src.index(m2):]
-          open("/tmp/build-mpv-only.sh", "w").write(out)
-          '
-            chmod +x /tmp/build-mpv-only.sh
-            /tmp/build-mpv-only.sh
+            SKIP_DEPS=1
           else
             echo "Cache miss (or rebuild_deps requested). Running full build and capturing dependencies..."
             touch /tmp/.before_deps
-            ./ci/build-mingw64-full.sh
+          fi
+
+          SKIP_DEPS="${SKIP_DEPS}" python3 -c '
+          import os
+          src = open("ci/build-mingw64-full.sh").read()
+          if os.environ["SKIP_DEPS"] == "1":
+              m1, m2 = "group \"Building FFmpeg\"", "group \"Building mpv\""
+              assert m1 in src and m2 in src, "Expected markers not found in ci/build-mingw64-full.sh"
+              src = src[:src.index(m1)] + "\n# [cached] skipped third-party dependency builds\n\n" + src[src.index(m2):]
+          old_setup = "meson setup build \"${mpv_args[@]}\""
+          assert old_setup in src, "meson setup line not found"
+          src = src.replace(old_setup, old_setup + " -Dlibmpv=false -Dtests=false", 1)
+          # Strip artifact-libmpv steps since libmpv is not packaged in end-user zip
+          out_lines = []
+          for line in src.splitlines(True):
+              if "artifact-libmpv/" in line and line.lstrip().startswith("cp "):
+                  continue
+              line = line.replace(" artifact-libmpv/include/mpv", "")
+              line = line.replace(" artifact-libmpv/libmpv*.dll", "")
+              line = line.replace(" artifact-libmpv", "")
+              out_lines.append(line)
+          open("/tmp/build-mpv.sh", "w").write("".join(out_lines))
+          '
+          chmod +x /tmp/build-mpv.sh
+          /tmp/build-mpv.sh
+
+          if [[ "${SKIP_DEPS}" == "0" ]]; then
             mkdir -p .deps-cache
             find "${FFBUILD_PREFIX}" \( -type f -o -type l \) -newer /tmp/.before_deps > /tmp/deps-files.txt
             tar -czf "${CACHE_TAR}" -T /tmp/deps-files.txt
@@ -94,7 +112,7 @@ jobs:
           git clone --depth=1 https://github.com/po5/thumbfast.git /tmp/mpv-extras/thumbfast
 
           CFG_DIR="artifact/portable_config"
-          mkdir -p "${CFG_DIR}/scripts" "${CFG_DIR}/fonts" "${CFG_DIR}/script-opts"
+          mkdir -p "${CFG_DIR}/scripts" "${CFG_DIR}/script-modules" "${CFG_DIR}/fonts" "${CFG_DIR}/script-opts"
 
           # ModernZ OSC + Fluent icons + locale pack
           cp /tmp/mpv-extras/ModernZ/modernz.lua "${CFG_DIR}/scripts/"
@@ -109,12 +127,12 @@ jobs:
           printf '%s\n' \
             '# 禁用原生 OSC，启用 ModernZ 现代中文控制条' \
             'osc=no' \
-            '# 默认启用安全硬件解码，降低 CPU 占用并提升高码率视频播放与拖动窗口流畅度' \
-            'hwdec=auto-safe' \
             '# 如需隐藏 Windows 原生标题栏并改用 ModernZ 悬浮顶栏，可取消下一行注释：' \
             '# title-bar=no' \
             '' \
             '# 以下选项已内置为默认值，如需关闭或修改可取消对应行注释：' \
+            '# 默认启用安全硬件解码，降低 CPU 占用并提升高码率视频播放与拖动窗口流畅度' \
+            '# hwdec=auto-safe' \
             '# 字幕参与 HDR 色调映射（注意：字幕会被限制在画面内，黑边里的字幕会被裁掉）' \
             '# blend-subtitles=yes' \
             '# image-subs-hdr-peak=video' \
@@ -135,49 +153,40 @@ jobs:
             'volume_control=yes' \
             > "${CFG_DIR}/script-opts/modernz.conf"
 
-          # Auto-updater, ModernZ layout persistence, smart SC sub selector, per-video/global prefs, open dialog, autoload playlist, AI subtitle translator
+          # Auto-updater, smart SC sub selector, per-video/global prefs & ModernZ persistence, open dialog, autoload playlist, AI subtitle translator
           cp zh-cn-extras/mpv-updater.ps1 artifact/
-          cp zh-cn-extras/updater.lua "${CFG_DIR}/scripts/"
-          cp zh-cn-extras/modernz_persist.lua "${CFG_DIR}/scripts/"
-          cp zh-cn-extras/zh_sub_select.lua "${CFG_DIR}/scripts/"
-          cp zh-cn-extras/video_prefs.lua "${CFG_DIR}/scripts/"
-          cp zh-cn-extras/open_dialog.lua "${CFG_DIR}/scripts/"
-          cp zh-cn-extras/ai_sub_translate.lua "${CFG_DIR}/scripts/"
-          cp TOOLS/lua/autoload.lua "${CFG_DIR}/scripts/"
-          cp zh-cn-extras/updater.conf "${CFG_DIR}/script-opts/"
-          cp zh-cn-extras/autoload.conf "${CFG_DIR}/script-opts/"
+          cp zh-cn-extras/zh_common.lua "${CFG_DIR}/script-modules/"
+          cp zh-cn-extras/{updater,zh_sub_select,video_prefs,open_dialog,ai_sub_translate}.lua \
+             TOOLS/lua/autoload.lua "${CFG_DIR}/scripts/"
+          cp zh-cn-extras/{updater,autoload}.conf "${CFG_DIR}/script-opts/"
 
           # Local OpenCC Simplified/Traditional Chinese dictionaries (Apache-2.0, zero API needed for S2T/T2S)
           git clone --depth=1 https://github.com/BYVoid/OpenCC.git /tmp/mpv-extras/OpenCC
           mkdir -p "${CFG_DIR}/ai-sub-dict"
-          cp /tmp/mpv-extras/OpenCC/data/dictionary/STCharacters.txt \
-             /tmp/mpv-extras/OpenCC/data/dictionary/STPhrases.txt \
-             /tmp/mpv-extras/OpenCC/data/dictionary/TSCharacters.txt \
-             /tmp/mpv-extras/OpenCC/data/dictionary/TSPhrases.txt \
+          cp /tmp/mpv-extras/OpenCC/data/dictionary/{STCharacters,STPhrases,TSCharacters,TSPhrases}.txt \
              "${CFG_DIR}/ai-sub-dict/"
 
           # Native Win32 helpers (zero extra DLLs, instant startup)
-          "${FFBUILD_CROSS_PREFIX}gcc" -O2 -s -Wall -Wextra -mwindows -static-libgcc \
+          WIN_CFLAGS=(-O2 -s -Wall -Wextra -mwindows -static-libgcc -finput-charset=UTF-8)
+          WIN_HTTP_LIBS=(-lwinhttp -lcomctl32 -lgdi32 -luser32 -lshell32 -ladvapi32)
+          "${FFBUILD_CROSS_PREFIX}gcc" "${WIN_CFLAGS[@]}" \
             zh-cn-extras/mpv-open-dialog.c -o artifact/mpv-open-dialog.exe \
             -lcomdlg32 -lole32 -lshell32 -luser32 -luuid
-          "${FFBUILD_CROSS_PREFIX}gcc" -O2 -s -Wall -Wextra -mwindows -static-libgcc \
-            -finput-charset=UTF-8 zh-cn-extras/mpv-updater-gui.c \
-            -o artifact/mpv-updater-gui.exe \
-            -lwinhttp -lcomctl32 -lgdi32 -luser32 -lshell32 -ladvapi32
-          "${FFBUILD_CROSS_PREFIX}gcc" -O2 -s -Wall -Wextra -mwindows -static-libgcc \
-            -finput-charset=UTF-8 zh-cn-extras/mpv-ai-sub.c zh-cn-extras/ai_sub_core.c \
-            -o artifact/mpv-ai-sub.exe \
-            -lwinhttp -lcomctl32 -lgdi32 -luser32 -lshell32 -ladvapi32
+          "${FFBUILD_CROSS_PREFIX}gcc" "${WIN_CFLAGS[@]}" \
+            zh-cn-extras/mpv-updater-gui.c -o artifact/mpv-updater-gui.exe "${WIN_HTTP_LIBS[@]}"
+          "${FFBUILD_CROSS_PREFIX}gcc" "${WIN_CFLAGS[@]}" \
+            zh-cn-extras/mpv-ai-sub.c zh-cn-extras/ai_sub_core.c -o artifact/mpv-ai-sub.exe "${WIN_HTTP_LIBS[@]}"
           ls -lh artifact/mpv-open-dialog.exe artifact/mpv-updater-gui.exe artifact/mpv-ai-sub.exe
 
           # Strip unnecessary docs/license files from end-user package
-          rm -f artifact/*.md artifact/LICENSE* artifact/README* artifact/COPYING* artifact/Copyright
+          rm -f artifact/*.md artifact/LICENSE*
 
           rm -rf /tmp/mpv-extras
 
       - name: Package Windows 64-bit zip and SHA256SUMS
         id: package
         run: |
+          GIT=(git -c safe.directory='*')
           VERSION_FILE=$(find . -path "*/common/version.h" -type f | head -n 1)
           VER=$(grep VERSION "$VERSION_FILE" | cut -d'"' -f2 | tr ' /' '--')
 
@@ -187,7 +196,7 @@ jobs:
           elif [[ "${GITHUB_REF}" == refs/tags/* ]]; then
             RELEASE_TAG="${GITHUB_REF_NAME}"
           else
-            LAST_MINOR=$(git -c safe.directory='*' tag -l 'v1.*' | sed -n 's/^v1\.\([0-9][0-9]*\)$/\1/p' | sort -n | tail -n 1)
+            LAST_MINOR=$("${GIT[@]}" tag -l 'v1.*' | sed -n 's/^v1\.\([0-9][0-9]*\)$/\1/p' | sort -n | tail -n 1)
             if [[ -z "${LAST_MINOR}" ]]; then
               RELEASE_TAG="v1.0"
             else
@@ -215,12 +224,12 @@ jobs:
           if [[ -s zh-cn-extras/RELEASE_NOTES.md ]]; then
             cp zh-cn-extras/RELEASE_NOTES.md release_notes.md
           else
-            PREV_TAG=$(git -c safe.directory='*' tag -l 'v1.*' | grep -vx "${RELEASE_TAG}" | sort -V | tail -n 1 || true)
+            PREV_TAG=$("${GIT[@]}" tag -l 'v1.*' | grep -vx "${RELEASE_TAG}" | sort -V | tail -n 1 || true)
             printf '### 本次更新内容 (%s)\n\n' "${RELEASE_TAG}" > release_notes.md
             if [[ -n "${PREV_TAG}" ]]; then
-              git -c safe.directory='*' log --no-merges --pretty=format:'- %s (%h)' "${PREV_TAG}..HEAD" >> release_notes.md
+              "${GIT[@]}" log --no-merges --pretty=format:'- %s (%h)' "${PREV_TAG}..HEAD" >> release_notes.md
             else
-              git -c safe.directory='*' log -n 10 --no-merges --pretty=format:'- %s (%h)' >> release_notes.md
+              "${GIT[@]}" log -n 10 --no-merges --pretty=format:'- %s (%h)' >> release_notes.md
             fi
             printf '\n' >> release_notes.md
           fi

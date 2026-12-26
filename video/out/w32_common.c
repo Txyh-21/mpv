@@ -164,8 +164,7 @@ struct vo_w32_state {
     // updates on move/resize/displaychange
     double display_fps;
 
-    bool moving;
-    atomic_bool moving_atomic;
+    atomic_bool moving;
 
     union {
         uint8_t snapped;
@@ -1378,7 +1377,7 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam,
         // Window may intersect with new monitors (see VOCTRL_GET_DISPLAY_NAMES).
         // Avoid firing per-pixel during interactive drag; WM_EXITSIZEMOVE resyncs
         // once dragging ends, and update_display_info() still signals on monitor change.
-        if (!w32->moving)
+        if (!atomic_load_explicit(&w32->moving, memory_order_relaxed))
             signal_events(w32, VO_EVENT_WIN_STATE);
 
         update_display_info(w32);  // if we moved between monitors
@@ -1403,8 +1402,7 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam,
         break;
     }
     case WM_ENTERSIZEMOVE:
-        w32->moving = true;
-        atomic_store_explicit(&w32->moving_atomic, true, memory_order_release);
+        atomic_store_explicit(&w32->moving, true, memory_order_release);
         if (w32->snapped != 0) {
             // Save the cursor offset from the window borders,
             // so the player window can be unsnapped later
@@ -1417,8 +1415,7 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam,
         }
         break;
     case WM_EXITSIZEMOVE:
-        w32->moving = false;
-        atomic_store_explicit(&w32->moving_atomic, false, memory_order_release);
+        atomic_store_explicit(&w32->moving, false, memory_order_release);
         if (w32->pending_resize)
             window_resize(w32);
         signal_events(w32, VO_EVENT_WIN_STATE);
@@ -2078,7 +2075,7 @@ static void gui_thread_reconfig(void *ptr)
 {
     struct vo_w32_state *w32 = ptr;
     // Hold any resizes until the window is dropped.
-    if (w32->moving) {
+    if (atomic_load_explicit(&w32->moving, memory_order_relaxed)) {
         w32->pending_resize = true;
         return;
     }
@@ -2240,7 +2237,7 @@ static MP_THREAD_VOID gui_thread(void *ptr)
         EnableWindow(w32->window, 0);
 
     w32->cursor_visible = true;
-    w32->moving = false;
+    atomic_store_explicit(&w32->moving, false, memory_order_relaxed);
     w32->snapped = 0;
     w32->snap_dx = w32->snap_dy = 0;
 
@@ -2664,7 +2661,7 @@ HWND vo_w32_hwnd(struct vo *vo)
 bool vo_w32_is_moving(struct vo *vo)
 {
     struct vo_w32_state *w32 = vo ? vo->w32 : NULL;
-    return w32 && atomic_load_explicit(&w32->moving_atomic, memory_order_acquire);
+    return w32 && atomic_load_explicit(&w32->moving, memory_order_acquire);
 }
 
 void vo_w32_swapchain(struct vo *vo, void *swapchain)

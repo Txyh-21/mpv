@@ -12,11 +12,15 @@
  *   2. Translator worker:
  *      mpv-ai-sub.exe --translate --config <ai_sub.json> --input <sub_path>
  *                     --output <out_path> --title <video_title> --dict-dir <dict_dir>
+ *                     [--window-ms <ms> --window-before <n> --window-after <n> --cache <path>]
+ *                     [--progress-file <path>]
  *        Stdout protocol (UTF-8 lines):
  *          PROGRESS\t<pct>\t<message>\n
- *          DONE\t<out_path>\n        (exit 0)
- *          NEED_CONFIG\n             (exit 3)
- *          ERROR\t<message>\n        (exit 1)
+ *          PREVIEW\t<path>\t<start_ms>\t<end_ms>\n (exit 0)
+ *          LOCAL_FAST\n / SKIP_SHORT\n             (exit 0)
+ *          DONE\t<out_path>\n                      (exit 0)
+ *          NEED_CONFIG\n                           (exit 3)
+ *          ERROR\t<message>\n                      (exit 1)
  *
  * Build (MinGW-w64):
  *   x86_64-w64-mingw32-gcc -O2 -s -Wall -Wextra -mwindows -static-libgcc \
@@ -25,51 +29,13 @@
  *       -lwinhttp -lcomctl32 -lgdi32 -luser32 -lshell32 -ladvapi32
  */
 
-#ifndef UNICODE
-#define UNICODE
-#endif
-#ifndef _UNICODE
-#define _UNICODE
-#endif
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef _WIN32_WINNT
-#define _WIN32_WINNT 0x0601
-#endif
-#ifndef _WIN32_IE
-#define _WIN32_IE 0x0600
-#endif
-
-#include <windows.h>
-#include <windowsx.h>
+#define MPV_WIN32_COMMON_UI
+#define MPV_WIN32_COMMON_NET
+#include "win32_common.h"
 #include <shellapi.h>
-#include <winhttp.h>
-#include <commctrl.h>
 #include <stdbool.h>
-#include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <wchar.h>
 
 #include "ai_sub_core.h"
-
-#ifndef WM_DPICHANGED
-#define WM_DPICHANGED 0x02E0
-#endif
-#ifndef WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2
-#define WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 0x00000800
-#endif
-#ifndef WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3
-#define WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3 0x00002000
-#endif
-#ifndef DWMWA_WINDOW_CORNER_PREFERENCE
-#define DWMWA_WINDOW_CORNER_PREFERENCE 33
-#endif
-#ifndef DWMWCP_ROUND
-#define DWMWCP_ROUND 2
-#endif
 
 /* Control IDs */
 #define IDC_CMB_TRACK        2001
@@ -92,37 +58,17 @@
 
 #define WM_APP_TEST_DONE     (WM_APP + 10)
 
-/* Win11 Fluent Light Palette */
-#define CLR_BG            RGB(243, 243, 243)
-#define CLR_TEXT          RGB(31, 31, 31)
-#define CLR_TEXT_MUTED    RGB(102, 102, 102)
-#define CLR_OK            RGB(16, 124, 16)
-#define CLR_ERR           RGB(196, 43, 28)
-#define CLR_PRIMARY       RGB(0, 103, 192)
-#define CLR_PRIMARY_HOV   RGB(25, 117, 197)
-#define CLR_PRIMARY_PRS   RGB(0, 90, 158)
-#define CLR_SEC_BG        RGB(255, 255, 255)
-#define CLR_SEC_HOV       RGB(249, 249, 249)
-#define CLR_SEC_PRS       RGB(237, 237, 237)
-#define CLR_SEC_BD        RGB(214, 214, 214)
-#define CLR_SEC_BD_HOV    RGB(191, 191, 191)
-
-typedef BOOL (WINAPI *PFN_SetProcessDpiAwarenessContext)(HANDLE);
-typedef BOOL (WINAPI *PFN_SetProcessDPIAware)(void);
-typedef UINT (WINAPI *PFN_GetDpiForWindow)(HWND);
-typedef HRESULT (WINAPI *PFN_DwmSetWindowAttribute)(HWND, DWORD, LPCVOID, DWORD);
-
-static PFN_GetDpiForWindow g_pfnGetDpiForWindow = NULL;
+#define wide_to_utf8 win32_wide_to_utf8_alloc
+#define utf8_to_wide win32_utf8_to_wide_alloc
+#define trim_utf8 win32_trim_utf8
+#define ensure_parent_dir_wide win32_ensure_parent_dirs
+#define read_file_wide win32_read_file_wide
+#define write_stdout_utf8 win32_write_stdout_utf8
 
 typedef struct {
     int id;
     WCHAR label[256];
 } TrackItem;
-
-typedef struct {
-    BOOL hover;
-    BOOL pressed;
-} BtnState;
 
 static const WCHAR *kPresetLangs[] = {
     L"简体中文",
@@ -137,127 +83,6 @@ static const WCHAR *kPresetLangs[] = {
     L"自定义"
 };
 static const int kPresetLangCount = (int)(sizeof(kPresetLangs) / sizeof(kPresetLangs[0]));
-
-/* ============================================================================
- * Encoding & Filesystem Helpers
- * ========================================================================== */
-
-static char *wide_to_utf8(const WCHAR *ws)
-{
-    if (!ws)
-        return NULL;
-    int len = WideCharToMultiByte(CP_UTF8, 0, ws, -1, NULL, 0, NULL, NULL);
-    if (len <= 0)
-        return NULL;
-    char *out = (char *)malloc((size_t)len);
-    if (!out)
-        return NULL;
-    WideCharToMultiByte(CP_UTF8, 0, ws, -1, out, len, NULL, NULL);
-    return out;
-}
-
-static WCHAR *utf8_to_wide(const char *s)
-{
-    if (!s)
-        return NULL;
-    int len = MultiByteToWideChar(CP_UTF8, 0, s, -1, NULL, 0);
-    if (len <= 0)
-        return NULL;
-    WCHAR *out = (WCHAR *)malloc((size_t)len * sizeof(WCHAR));
-    if (!out)
-        return NULL;
-    MultiByteToWideChar(CP_UTF8, 0, s, -1, out, len);
-    return out;
-}
-
-static void trim_utf8(char *s)
-{
-    if (!s)
-        return;
-    size_t len = strlen(s);
-    while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t' || s[len - 1] == '\r' || s[len - 1] == '\n'))
-        s[--len] = '\0';
-    size_t start = 0;
-    while (s[start] == ' ' || s[start] == '\t' || s[start] == '\r' || s[start] == '\n')
-        start++;
-    if (start > 0)
-        memmove(s, s + start, len - start + 1);
-}
-
-static void ensure_parent_dir_wide(const WCHAR *filepath)
-{
-    if (!filepath || !filepath[0])
-        return;
-    WCHAR buf[MAX_PATH * 4];
-    wcsncpy(buf, filepath, (sizeof(buf) / sizeof(buf[0])) - 1);
-    buf[(sizeof(buf) / sizeof(buf[0])) - 1] = L'\0';
-
-    for (WCHAR *p = buf; *p; p++) {
-        if (*p == L'/')
-            *p = L'\\';
-    }
-    WCHAR *last_slash = wcsrchr(buf, L'\\');
-    if (!last_slash)
-        return;
-    *last_slash = L'\0';
-
-    for (WCHAR *p = buf; *p; p++) {
-        if (*p == L'\\') {
-            if (p == buf || (p - buf == 2 && buf[1] == L':'))
-                continue;
-            *p = L'\0';
-            CreateDirectoryW(buf, NULL);
-            *p = L'\\';
-        }
-    }
-    CreateDirectoryW(buf, NULL);
-}
-
-static char *read_file_wide(const WCHAR *path, size_t *out_len)
-{
-    if (out_len)
-        *out_len = 0;
-    if (!path || !path[0])
-        return NULL;
-    FILE *fp = _wfopen(path, L"rb");
-    if (!fp)
-        return NULL;
-    if (fseek(fp, 0, SEEK_END) != 0) {
-        fclose(fp);
-        return NULL;
-    }
-    long sz = ftell(fp);
-    if (sz < 0 || sz > 64 * 1024 * 1024) {
-        fclose(fp);
-        return NULL;
-    }
-    fseek(fp, 0, SEEK_SET);
-    char *buf = (char *)malloc((size_t)sz + 1);
-    if (!buf) {
-        fclose(fp);
-        return NULL;
-    }
-    size_t n = fread(buf, 1, (size_t)sz, fp);
-    fclose(fp);
-    buf[n] = '\0';
-    if (out_len)
-        *out_len = n;
-    return buf;
-}
-
-static void write_stdout_utf8(const char *s)
-{
-    if (!s || !s[0])
-        return;
-    HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
-    if (hOut && hOut != INVALID_HANDLE_VALUE) {
-        DWORD written = 0;
-        WriteFile(hOut, s, (DWORD)strlen(s), &written, NULL);
-    } else {
-        fputs(s, stdout);
-        fflush(stdout);
-    }
-}
 
 static void emit_progress(int pct, const char *msg)
 {
@@ -276,14 +101,13 @@ static void emit_error(const char *msg)
 }
 
 /* ============================================================================
- * Minimal Tracks JSON Parser: [{"id":1,"label":"..."}, ...]
+ * Tracks JSON Parser: [{"id":1,"label":"..."}, ...]
  * ========================================================================== */
 
 static int parse_tracks_file(const WCHAR *path, TrackItem **out_items)
 {
     *out_items = NULL;
-    size_t len = 0;
-    char *json = read_file_wide(path, &len);
+    char *json = read_file_wide(path, NULL);
     if (!json)
         return 0;
 
@@ -296,59 +120,38 @@ static int parse_tracks_file(const WCHAR *path, TrackItem **out_items)
     }
 
     const char *p = json;
-    while ((p = strchr(p, '{')) != NULL) {
-        const char *end = strchr(p, '}');
-        if (!end)
+    while (*p) {
+        const char *id_val = ai_json_find_key(p, "id");
+        if (!id_val)
+            break;
+        int tid = atoi(id_val);
+        const char *lbl_val = ai_json_find_key(id_val, "label");
+        if (!lbl_val || *lbl_val != '"')
             break;
 
-        const char *id_key = strstr(p, "\"id\"");
-        const char *lbl_key = strstr(p, "\"label\"");
-        if (id_key && id_key < end && lbl_key && lbl_key < end) {
-            const char *colon = strchr(id_key + 4, ':');
-            int tid = colon && colon < end ? atoi(colon + 1) : 0;
-
-            const char *lcolon = strchr(lbl_key + 7, ':');
-            if (lcolon && lcolon < end) {
-                const char *q = strchr(lcolon + 1, '"');
-                if (q && q < end) {
-                    q++;
-                    StrBuf sb;
-                    sb_init(&sb);
-                    while (q < end && *q && *q != '"') {
-                        if (*q == '\\' && q + 1 < end) {
-                            q++;
-                            if (*q == 'n') sb_append_char(&sb, ' ');
-                            else if (*q == 't') sb_append_char(&sb, ' ');
-                            else sb_append_char(&sb, *q);
-                            q++;
-                        } else {
-                            sb_append_char(&sb, *q++);
-                        }
-                    }
-                    if (tid > 0 && sb.data && sb.data[0]) {
-                        if (count == cap) {
-                            cap *= 2;
-                            TrackItem *ni = (TrackItem *)realloc(items, (size_t)cap * sizeof(TrackItem));
-                            if (!ni) {
-                                sb_free(&sb);
-                                break;
-                            }
-                            items = ni;
-                        }
-                        items[count].id = tid;
-                        WCHAR *wl = utf8_to_wide(sb.data);
-                        if (wl) {
-                            wcsncpy(items[count].label, wl, 255);
-                            items[count].label[255] = L'\0';
-                            free(wl);
-                            count++;
-                        }
-                    }
-                    sb_free(&sb);
-                }
+        StrBuf sb;
+        sb_init(&sb);
+        const char *next = lbl_val;
+        if (ai_json_parse_string(&next, &sb) && tid > 0 && sb.data && sb.data[0]) {
+            for (size_t k = 0; k < sb.len; k++) {
+                if (sb.data[k] == '\n' || sb.data[k] == '\r' || sb.data[k] == '\t')
+                    sb.data[k] = ' ';
             }
+            if (count == cap) {
+                cap *= 2;
+                TrackItem *ni = (TrackItem *)realloc(items, (size_t)cap * sizeof(TrackItem));
+                if (!ni) {
+                    sb_free(&sb);
+                    break;
+                }
+                items = ni;
+            }
+            items[count].id = tid;
+            if (win32_utf8_to_wide_buf(sb.data, items[count].label, 256))
+                count++;
         }
-        p = end + 1;
+        sb_free(&sb);
+        p = next;
     }
 
     free(json);
@@ -413,11 +216,11 @@ static BOOL g_testing = FALSE;
 static COLORREF g_test_color = CLR_TEXT_MUTED;
 static volatile LONG g_gui_closing = 0;
 
-static BtnState g_st_translate = { FALSE, FALSE };
-static BtnState g_st_save = { FALSE, FALSE };
-static BtnState g_st_close = { FALSE, FALSE };
-static BtnState g_st_toggle = { FALSE, FALSE };
-static BtnState g_st_test = { FALSE, FALSE };
+static Win32CtrlState g_st_translate = { FALSE, FALSE };
+static Win32CtrlState g_st_save = { FALSE, FALSE };
+static Win32CtrlState g_st_close = { FALSE, FALSE };
+static Win32CtrlState g_st_toggle = { FALSE, FALSE };
+static Win32CtrlState g_st_test = { FALSE, FALSE };
 
 typedef struct {
     SubDoc *doc;
@@ -459,6 +262,14 @@ typedef struct {
     WCHAR message[512];
 } TestApiResult;
 
+static void set_wide_msg_utf8(WCHAR *dst, size_t dst_count, const char *utf8, const WCHAR *fallback)
+{
+    if (!win32_utf8_to_wide_buf(utf8, dst, dst_count) || !dst[0]) {
+        wcsncpy(dst, fallback, dst_count - 1);
+        dst[dst_count - 1] = L'\0';
+    }
+}
+
 static DWORD WINAPI api_test_thread_proc(LPVOID param)
 {
     TestApiJob *job = (TestApiJob *)param;
@@ -482,25 +293,18 @@ static DWORD WINAPI api_test_thread_proc(LPVOID param)
         sb_init(&req_json);
         StrBuf reply;
         sb_init(&reply);
-        char finish_reason[64] = {0};
 
         if (!ai_sub_build_test_request_json(job->model, job->reasoning_effort, &req_json)) {
             res->ok = false;
             wcsncpy(res->message, L"failed（构造测试请求失败）", 511);
         } else if (!winhttp_chat_request(endpoint, job->api_key, job->use_proxy,
                                          req_json.data, req_json.len, 0, 0, NULL,
-                                         &reply, finish_reason, sizeof(finish_reason),
+                                         &reply, NULL, 0,
                                          err_msg, sizeof(err_msg))) {
             res->ok = false;
             char full[600];
             snprintf(full, sizeof(full), "failed（%s）", err_msg[0] ? err_msg : "连接失败或无回复");
-            WCHAR *w = utf8_to_wide(full);
-            if (w) {
-                wcsncpy(res->message, w, 511);
-                free(w);
-            } else {
-                wcsncpy(res->message, L"failed", 511);
-            }
+            set_wide_msg_utf8(res->message, 512, full, L"failed");
         } else {
             char trimmed[256] = {0};
             if (reply.data) {
@@ -526,13 +330,7 @@ static DWORD WINAPI api_test_thread_proc(LPVOID param)
                 res->ok = true;
                 char ok_buf[360];
                 snprintf(ok_buf, sizeof(ok_buf), "连接成功（AI 回复：%s）", trimmed);
-                WCHAR *w = utf8_to_wide(ok_buf);
-                if (w) {
-                    wcsncpy(res->message, w, 511);
-                    free(w);
-                } else {
-                    wcsncpy(res->message, L"连接成功 (success)", 511);
-                }
+                set_wide_msg_utf8(res->message, 512, ok_buf, L"连接成功 (success)");
             } else {
                 res->ok = false;
                 char fail_buf[360];
@@ -540,13 +338,7 @@ static DWORD WINAPI api_test_thread_proc(LPVOID param)
                     snprintf(fail_buf, sizeof(fail_buf), "failed（AI 回复：%s）", trimmed);
                 else
                     snprintf(fail_buf, sizeof(fail_buf), "failed（AI 无回复）");
-                WCHAR *w = utf8_to_wide(fail_buf);
-                if (w) {
-                    wcsncpy(res->message, w, 511);
-                    free(w);
-                } else {
-                    wcsncpy(res->message, L"failed", 511);
-                }
+                set_wide_msg_utf8(res->message, 512, fail_buf, L"failed");
             }
         }
         sb_free(&req_json);
@@ -566,57 +358,10 @@ static DWORD WINAPI api_test_thread_proc(LPVOID param)
 
 static int dpi_scale(int px)
 {
-    return MulDiv(px, (int)g_dpi, 96);
+    return win32_dpi_scale(px, g_dpi);
 }
 
-static void enable_high_dpi(void)
-{
-    HMODULE user32 = GetModuleHandleW(L"user32.dll");
-    if (!user32)
-        return;
-    g_pfnGetDpiForWindow = (PFN_GetDpiForWindow)(void *)GetProcAddress(user32, "GetDpiForWindow");
-    PFN_SetProcessDpiAwarenessContext pfnCtx =
-        (PFN_SetProcessDpiAwarenessContext)(void *)GetProcAddress(user32, "SetProcessDpiAwarenessContext");
-    if (pfnCtx && pfnCtx((HANDLE)(intptr_t)-4))
-        return;
-    PFN_SetProcessDPIAware pfnAware =
-        (PFN_SetProcessDPIAware)(void *)GetProcAddress(user32, "SetProcessDPIAware");
-    if (pfnAware)
-        pfnAware();
-}
-
-static UINT query_window_dpi(HWND hwnd)
-{
-    if (g_pfnGetDpiForWindow && hwnd) {
-        UINT d = g_pfnGetDpiForWindow(hwnd);
-        if (d > 0)
-            return d;
-    }
-    HDC hdc = GetDC(hwnd);
-    if (hdc) {
-        int d = GetDeviceCaps(hdc, LOGPIXELSY);
-        ReleaseDC(hwnd, hdc);
-        if (d > 0)
-            return (UINT)d;
-    }
-    return 96;
-}
-
-static void enable_rounded_corners(HWND hwnd)
-{
-    HMODULE dwmapi = LoadLibraryW(L"dwmapi.dll");
-    if (!dwmapi)
-        return;
-    PFN_DwmSetWindowAttribute pfn =
-        (PFN_DwmSetWindowAttribute)(void *)GetProcAddress(dwmapi, "DwmSetWindowAttribute");
-    if (pfn) {
-        DWORD pref = DWMWCP_ROUND;
-        pfn(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &pref, sizeof(pref));
-    }
-    FreeLibrary(dwmapi);
-}
-
-static BtnState *btn_state_for_id(int id)
+static Win32CtrlState *btn_state_for_id(int id)
 {
     switch (id) {
     case IDC_BTN_TRANSLATE:  return &g_st_translate;
@@ -626,91 +371,6 @@ static BtnState *btn_state_for_id(int id)
     case IDC_BTN_TEST:       return &g_st_test;
     default:                 return NULL;
     }
-}
-
-static LRESULT CALLBACK modern_btn_subclass(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam,
-                                            UINT_PTR uIdSubclass, DWORD_PTR dwRefData)
-{
-    (void)uIdSubclass;
-    BtnState *st = (BtnState *)dwRefData;
-    switch (msg) {
-    case WM_MOUSEMOVE:
-        if (st && !st->hover) {
-            st->hover = TRUE;
-            TRACKMOUSEEVENT tme;
-            tme.cbSize = sizeof(tme);
-            tme.dwFlags = TME_LEAVE;
-            tme.hwndTrack = hwnd;
-            tme.dwHoverTime = 0;
-            TrackMouseEvent(&tme);
-            InvalidateRect(hwnd, NULL, FALSE);
-        }
-        break;
-    case WM_MOUSELEAVE:
-        if (st) {
-            st->hover = FALSE;
-            st->pressed = FALSE;
-            InvalidateRect(hwnd, NULL, FALSE);
-        }
-        break;
-    case WM_LBUTTONDOWN:
-        if (st) {
-            st->pressed = TRUE;
-            InvalidateRect(hwnd, NULL, FALSE);
-        }
-        break;
-    case WM_LBUTTONUP:
-        if (st) {
-            st->pressed = FALSE;
-            InvalidateRect(hwnd, NULL, FALSE);
-        }
-        break;
-    case WM_NCDESTROY:
-        RemoveWindowSubclass(hwnd, modern_btn_subclass, uIdSubclass);
-        break;
-    }
-    return DefSubclassProc(hwnd, msg, wParam, lParam);
-}
-
-static void draw_modern_button(const DRAWITEMSTRUCT *dis, BOOL primary)
-{
-    HDC hdc = dis->hDC;
-    RECT rc = dis->rcItem;
-    BtnState *st = btn_state_for_id((int)dis->CtlID);
-    BOOL pressed = (dis->itemState & ODS_SELECTED) || (st && st->pressed);
-    BOOL hover = (st && st->hover);
-
-    FillRect(hdc, &rc, g_bg_brush);
-
-    COLORREF bg, bd, fg;
-    if (primary) {
-        bg = pressed ? CLR_PRIMARY_PRS : (hover ? CLR_PRIMARY_HOV : CLR_PRIMARY);
-        bd = bg;
-        fg = RGB(255, 255, 255);
-    } else {
-        bg = pressed ? CLR_SEC_PRS : (hover ? CLR_SEC_HOV : CLR_SEC_BG);
-        bd = hover ? CLR_SEC_BD_HOV : CLR_SEC_BD;
-        fg = CLR_TEXT;
-    }
-
-    int rad = dpi_scale(5);
-    HBRUSH hbr = CreateSolidBrush(bg);
-    HPEN hpen = CreatePen(PS_SOLID, 1, bd);
-    HGDIOBJ oldBr = SelectObject(hdc, hbr);
-    HGDIOBJ oldPen = SelectObject(hdc, hpen);
-    RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, rad * 2, rad * 2);
-    SelectObject(hdc, oldBr);
-    SelectObject(hdc, oldPen);
-    DeleteObject(hbr);
-    DeleteObject(hpen);
-
-    WCHAR text[128] = {0};
-    GetWindowTextW(dis->hwndItem, text, 127);
-    SetBkMode(hdc, TRANSPARENT);
-    SetTextColor(hdc, fg);
-    HGDIOBJ oldFont = SelectObject(hdc, g_font_ui);
-    DrawTextW(hdc, text, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-    SelectObject(hdc, oldFont);
 }
 
 static void get_edit_utf8(HWND hwnd, char *dst, size_t dst_size)
@@ -755,47 +415,50 @@ static void update_custom_lang_enabled(void)
     ShowWindow(g_edt_custom_lang, is_custom ? SW_SHOW : SW_HIDE);
 }
 
+static void read_api_settings_from_ui(char *base_url, size_t base_sz,
+                                      char *api_key, size_t key_sz,
+                                      char *model, size_t model_sz,
+                                      char *reasoning_effort, size_t re_sz,
+                                      bool *use_proxy)
+{
+    get_edit_utf8(g_edt_base_url, base_url, base_sz);
+    if (!base_url[0])
+        snprintf(base_url, base_sz, "%s", "https://api.openai.com/v1");
+
+    get_edit_utf8(g_edt_api_key, api_key, key_sz);
+
+    get_edit_utf8(g_edt_model, model, model_sz);
+    if (!model[0])
+        snprintf(model, model_sz, "%s", "gpt-4o-mini");
+
+    int think_idx = (int)SendMessageW(g_cmb_thinking, CB_GETCURSEL, 0, 0);
+    snprintf(reasoning_effort, re_sz, "%s",
+             (think_idx >= 0 && think_idx < kThinkingCount) ? kThinkingValues[think_idx] : "auto");
+
+    *use_proxy = (SendMessageW(g_chk_proxy, BM_GETCHECK, 0, 0) == BST_CHECKED);
+}
+
 static void collect_and_save_config(void)
 {
     int lang_idx = (int)SendMessageW(g_cmb_lang, CB_GETCURSEL, 0, 0);
     if (lang_idx >= 0 && lang_idx < kPresetLangCount) {
-        char *u8 = wide_to_utf8(kPresetLangs[lang_idx]);
-        if (u8) {
-            strncpy(g_cfg.target_lang, u8, sizeof(g_cfg.target_lang) - 1);
-            g_cfg.target_lang[sizeof(g_cfg.target_lang) - 1] = '\0';
-            free(u8);
-        }
+        win32_wide_to_utf8_buf(kPresetLangs[lang_idx], g_cfg.target_lang, sizeof(g_cfg.target_lang));
     }
     get_edit_utf8(g_edt_custom_lang, g_cfg.custom_lang, sizeof(g_cfg.custom_lang));
 
     int style_idx = (int)SendMessageW(g_cmb_style, CB_GETCURSEL, 0, 0);
     strcpy(g_cfg.output_mode, style_idx == 1 ? "bilingual" : "pure");
 
-    get_edit_utf8(g_edt_base_url, g_cfg.api_base_url, sizeof(g_cfg.api_base_url));
-    if (!g_cfg.api_base_url[0])
-        strcpy(g_cfg.api_base_url, "https://api.openai.com/v1");
-
-    get_edit_utf8(g_edt_api_key, g_cfg.api_key, sizeof(g_cfg.api_key));
-
-    get_edit_utf8(g_edt_model, g_cfg.model, sizeof(g_cfg.model));
-    if (!g_cfg.model[0])
-        strcpy(g_cfg.model, "gpt-4o-mini");
-
-    int think_idx = (int)SendMessageW(g_cmb_thinking, CB_GETCURSEL, 0, 0);
-    if (think_idx >= 0 && think_idx < kThinkingCount)
-        strcpy(g_cfg.reasoning_effort, kThinkingValues[think_idx]);
-    else
-        strcpy(g_cfg.reasoning_effort, "auto");
-
-    g_cfg.use_proxy = (SendMessageW(g_chk_proxy, BM_GETCHECK, 0, 0) == BST_CHECKED);
+    read_api_settings_from_ui(g_cfg.api_base_url, sizeof(g_cfg.api_base_url),
+                              g_cfg.api_key, sizeof(g_cfg.api_key),
+                              g_cfg.model, sizeof(g_cfg.model),
+                              g_cfg.reasoning_effort, sizeof(g_cfg.reasoning_effort),
+                              &g_cfg.use_proxy);
     g_cfg.save_next_to_video = (SendMessageW(g_chk_save_next, BM_GETCHECK, 0, 0) == BST_CHECKED);
     g_cfg.preserve_ass_styles = (SendMessageW(g_chk_keep_ass, BM_GETCHECK, 0, 0) == BST_CHECKED);
 
     int trk_idx = (int)SendMessageW(g_cmb_track, CB_GETCURSEL, 0, 0);
-    if (trk_idx > 0 && trk_idx <= g_track_count)
-        g_selected_sid = g_tracks[trk_idx - 1].id;
-    else
-        g_selected_sid = 0;
+    g_selected_sid = (trk_idx > 0 && trk_idx <= g_track_count) ? g_tracks[trk_idx - 1].id : 0;
 
     ensure_parent_dir_wide(g_config_path_w);
     ai_sub_config_save(g_config_path_u8, &g_cfg);
@@ -811,18 +474,35 @@ static HWND add_label(HWND parent, const WCHAR *text, int x, int y, int w, int h
     return hw;
 }
 
+static HWND add_button(HWND parent, const WCHAR *text, int x, int y, int w, int h,
+                       int id, Win32CtrlState *st)
+{
+    HWND hw = CreateWindowExW(0, L"BUTTON", text,
+                              WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+                              dpi_scale(x), dpi_scale(y), dpi_scale(w), dpi_scale(h),
+                              parent, (HMENU)(intptr_t)id, GetModuleHandleW(NULL), NULL);
+    SetWindowSubclass(hw, win32_ctrl_subclass_proc, 1, (DWORD_PTR)st);
+    return hw;
+}
+
+static HWND add_checkbox(HWND parent, const WCHAR *text, int x, int y, int w, int id, bool checked)
+{
+    HWND hw = CreateWindowExW(0, L"BUTTON", text,
+                              WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+                              dpi_scale(x), dpi_scale(y), dpi_scale(w), dpi_scale(24),
+                              parent, (HMENU)(intptr_t)id, GetModuleHandleW(NULL), NULL);
+    SendMessageW(hw, WM_SETFONT, (WPARAM)g_font_ui, TRUE);
+    SendMessageW(hw, BM_SETCHECK, checked ? BST_CHECKED : BST_UNCHECKED, 0);
+    return hw;
+}
+
 static LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
     switch (msg) {
     case WM_CREATE: {
-        g_dpi = query_window_dpi(hwnd);
-        g_bg_brush = CreateSolidBrush(CLR_BG);
-        g_font_ui = CreateFontW(-dpi_scale(14), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-                                DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                                CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Microsoft YaHei UI");
-        g_font_small = CreateFontW(-dpi_scale(12), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-                                   DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                                   CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Microsoft YaHei UI");
+        g_dpi = win32_query_window_dpi(hwnd);
+        g_font_ui = win32_create_ui_font(14, g_dpi);
+        g_font_small = win32_create_ui_font(12, g_dpi);
 
         int lx = 24, lw = 112;
         int rx = 144, rw = 372;
@@ -845,7 +525,7 @@ static LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
         add_label(hwnd, L"目标语言", lx, y + 4, lw, 22, g_font_ui);
         g_cmb_lang = CreateWindowExW(0, L"COMBOBOX", NULL,
                                      WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
-                                     dpi_scale(rx), dpi_scale(y), dpi_scale(170), dpi_scale(260),
+                                     dpi_scale(rx), dpi_scale(y), dpi_scale(rw), dpi_scale(260),
                                      hwnd, (HMENU)(intptr_t)IDC_CMB_LANG, GetModuleHandleW(NULL), NULL);
         SendMessageW(g_cmb_lang, WM_SETFONT, (WPARAM)g_font_ui, TRUE);
         int sel_lang = 0;
@@ -859,7 +539,7 @@ static LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
         SendMessageW(g_cmb_lang, CB_SETCURSEL, (WPARAM)sel_lang, 0);
 
         g_edt_custom_lang = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
-                                            WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+                                            WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL,
                                             dpi_scale(rx + 180), dpi_scale(y), dpi_scale(rw - 180), dpi_scale(28),
                                             hwnd, (HMENU)(intptr_t)IDC_EDT_CUSTOM_LANG, GetModuleHandleW(NULL), NULL);
         SendMessageW(g_edt_custom_lang, WM_SETFONT, (WPARAM)g_font_ui, TRUE);
@@ -900,11 +580,8 @@ static LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
         SendMessageW(g_edt_api_key, WM_SETFONT, (WPARAM)g_font_ui, TRUE);
         set_edit_utf8(g_edt_api_key, g_cfg.api_key);
 
-        g_btn_toggle_key = CreateWindowExW(0, L"BUTTON", L"显示",
-                                           WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-                                           dpi_scale(rx + rw - 64), dpi_scale(y), dpi_scale(64), dpi_scale(28),
-                                           hwnd, (HMENU)(intptr_t)IDC_BTN_TOGGLE_KEY, GetModuleHandleW(NULL), NULL);
-        SetWindowSubclass(g_btn_toggle_key, modern_btn_subclass, 1, (DWORD_PTR)&g_st_toggle);
+        g_btn_toggle_key = add_button(hwnd, L"显示", rx + rw - 64, y, 64, 28,
+                                      IDC_BTN_TOGGLE_KEY, &g_st_toggle);
         y += row;
 
         /* Row 6: Model */
@@ -936,28 +613,14 @@ static LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
         y += row + 6;
 
         /* Checkboxes */
-        g_chk_proxy = CreateWindowExW(0, L"BUTTON", L"启用系统代理（读取 Windows 系统代理）",
-                                      WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
-                                      dpi_scale(rx), dpi_scale(y), dpi_scale(rw), dpi_scale(24),
-                                      hwnd, (HMENU)(intptr_t)IDC_CHK_PROXY, GetModuleHandleW(NULL), NULL);
-        SendMessageW(g_chk_proxy, WM_SETFONT, (WPARAM)g_font_ui, TRUE);
-        SendMessageW(g_chk_proxy, BM_SETCHECK, g_cfg.use_proxy ? BST_CHECKED : BST_UNCHECKED, 0);
+        g_chk_proxy = add_checkbox(hwnd, L"启用系统代理（读取 Windows 系统代理）",
+                                   rx, y, rw, IDC_CHK_PROXY, g_cfg.use_proxy);
         y += 30;
-
-        g_chk_save_next = CreateWindowExW(0, L"BUTTON", L"保存到视频同目录（默认保存至临时缓存目录）",
-                                          WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
-                                          dpi_scale(rx), dpi_scale(y), dpi_scale(rw), dpi_scale(24),
-                                          hwnd, (HMENU)(intptr_t)IDC_CHK_SAVE_NEXT, GetModuleHandleW(NULL), NULL);
-        SendMessageW(g_chk_save_next, WM_SETFONT, (WPARAM)g_font_ui, TRUE);
-        SendMessageW(g_chk_save_next, BM_SETCHECK, g_cfg.save_next_to_video ? BST_CHECKED : BST_UNCHECKED, 0);
+        g_chk_save_next = add_checkbox(hwnd, L"保存到视频同目录（默认保存至临时缓存目录）",
+                                       rx, y, rw, IDC_CHK_SAVE_NEXT, g_cfg.save_next_to_video);
         y += 30;
-
-        g_chk_keep_ass = CreateWindowExW(0, L"BUTTON", L"保留原 ASS 样式与位置标签",
-                                         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
-                                         dpi_scale(rx), dpi_scale(y), dpi_scale(rw), dpi_scale(24),
-                                         hwnd, (HMENU)(intptr_t)IDC_CHK_KEEP_ASS, GetModuleHandleW(NULL), NULL);
-        SendMessageW(g_chk_keep_ass, WM_SETFONT, (WPARAM)g_font_ui, TRUE);
-        SendMessageW(g_chk_keep_ass, BM_SETCHECK, g_cfg.preserve_ass_styles ? BST_CHECKED : BST_UNCHECKED, 0);
+        g_chk_keep_ass = add_checkbox(hwnd, L"保留原 ASS 样式与位置标签",
+                                      rx, y, rw, IDC_CHK_KEEP_ASS, g_cfg.preserve_ass_styles);
         y += 36;
 
         /* Hint */
@@ -974,31 +637,12 @@ static LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
         y += 30;
 
         /* Bottom buttons */
-        g_btn_test = CreateWindowExW(0, L"BUTTON", L"测试连接",
-                                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-                                     dpi_scale(lx), dpi_scale(y), dpi_scale(96), dpi_scale(34),
-                                     hwnd, (HMENU)(intptr_t)IDC_BTN_TEST, GetModuleHandleW(NULL), NULL);
-        SetWindowSubclass(g_btn_test, modern_btn_subclass, 1, (DWORD_PTR)&g_st_test);
+        g_btn_test      = add_button(hwnd, L"测试连接",   lx,  y, 96,  34, IDC_BTN_TEST,      &g_st_test);
+        g_btn_translate = add_button(hwnd, L"保存并翻译", 224, y, 116, 34, IDC_BTN_TRANSLATE, &g_st_translate);
+        g_btn_save      = add_button(hwnd, L"保存",       350, y, 78,  34, IDC_BTN_SAVE,      &g_st_save);
+        g_btn_close     = add_button(hwnd, L"关闭",       438, y, 78,  34, IDC_BTN_CLOSE,     &g_st_close);
 
-        g_btn_translate = CreateWindowExW(0, L"BUTTON", L"保存并翻译",
-                                          WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-                                          dpi_scale(224), dpi_scale(y), dpi_scale(116), dpi_scale(34),
-                                          hwnd, (HMENU)(intptr_t)IDC_BTN_TRANSLATE, GetModuleHandleW(NULL), NULL);
-        SetWindowSubclass(g_btn_translate, modern_btn_subclass, 1, (DWORD_PTR)&g_st_translate);
-
-        g_btn_save = CreateWindowExW(0, L"BUTTON", L"保存",
-                                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-                                     dpi_scale(350), dpi_scale(y), dpi_scale(78), dpi_scale(34),
-                                     hwnd, (HMENU)(intptr_t)IDC_BTN_SAVE, GetModuleHandleW(NULL), NULL);
-        SetWindowSubclass(g_btn_save, modern_btn_subclass, 1, (DWORD_PTR)&g_st_save);
-
-        g_btn_close = CreateWindowExW(0, L"BUTTON", L"关闭",
-                                      WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-                                      dpi_scale(438), dpi_scale(y), dpi_scale(78), dpi_scale(34),
-                                      hwnd, (HMENU)(intptr_t)IDC_BTN_CLOSE, GetModuleHandleW(NULL), NULL);
-        SetWindowSubclass(g_btn_close, modern_btn_subclass, 1, (DWORD_PTR)&g_st_close);
-
-        enable_rounded_corners(hwnd);
+        win32_enable_rounded_corners(hwnd);
         return 0;
     }
 
@@ -1007,17 +651,16 @@ static LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
         HDC hdc = (HDC)wParam;
         HWND ctl = (HWND)lParam;
         SetBkColor(hdc, CLR_BG);
-        if (ctl == g_lbl_test_status)
-            SetTextColor(hdc, g_test_color);
-        else
-            SetTextColor(hdc, CLR_TEXT);
+        SetTextColor(hdc, ctl == g_lbl_test_status ? g_test_color : CLR_TEXT);
         return (LRESULT)g_bg_brush;
     }
 
     case WM_DRAWITEM: {
         const DRAWITEMSTRUCT *dis = (const DRAWITEMSTRUCT *)lParam;
         if (dis && dis->CtlType == ODT_BUTTON) {
-            draw_modern_button(dis, dis->CtlID == IDC_BTN_TRANSLATE);
+            win32_draw_rounded_button(dis, dis->CtlID == IDC_BTN_TRANSLATE,
+                                      btn_state_for_id((int)dis->CtlID),
+                                      g_bg_brush, g_font_ui, g_dpi);
             return TRUE;
         }
         break;
@@ -1059,19 +702,11 @@ static LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
             if (!job)
                 return 0;
             job->hwnd = hwnd;
-            get_edit_utf8(g_edt_base_url, job->base_url, sizeof(job->base_url));
-            if (!job->base_url[0])
-                strcpy(job->base_url, "https://api.openai.com/v1");
-            get_edit_utf8(g_edt_api_key, job->api_key, sizeof(job->api_key));
-            get_edit_utf8(g_edt_model, job->model, sizeof(job->model));
-            if (!job->model[0])
-                strcpy(job->model, "gpt-4o-mini");
-            int think_idx = (int)SendMessageW(g_cmb_thinking, CB_GETCURSEL, 0, 0);
-            if (think_idx >= 0 && think_idx < kThinkingCount)
-                strcpy(job->reasoning_effort, kThinkingValues[think_idx]);
-            else
-                strcpy(job->reasoning_effort, "auto");
-            job->use_proxy = (SendMessageW(g_chk_proxy, BM_GETCHECK, 0, 0) == BST_CHECKED);
+            read_api_settings_from_ui(job->base_url, sizeof(job->base_url),
+                                      job->api_key, sizeof(job->api_key),
+                                      job->model, sizeof(job->model),
+                                      job->reasoning_effort, sizeof(job->reasoning_effort),
+                                      &job->use_proxy);
 
             g_testing = TRUE;
             g_test_color = CLR_TEXT_MUTED;
@@ -1121,9 +756,8 @@ static LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 
     case WM_DESTROY:
         InterlockedExchange(&g_gui_closing, 1);
-        if (g_bg_brush) DeleteObject(g_bg_brush);
-        if (g_font_ui) DeleteObject(g_font_ui);
-        if (g_font_small) DeleteObject(g_font_small);
+        if (g_font_ui) { DeleteObject(g_font_ui); g_font_ui = NULL; }
+        if (g_font_small) { DeleteObject(g_font_small); g_font_small = NULL; }
         PostQuitMessage(0);
         return 0;
     }
@@ -1132,34 +766,28 @@ static LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 
 static int run_gui_mode(const WCHAR *config_w, const WCHAR *tracks_w, HWND owner_hwnd)
 {
-    enable_high_dpi();
+    win32_enable_dpi_awareness();
     INITCOMMONCONTROLSEX icc = { sizeof(icc), ICC_STANDARD_CLASSES };
     InitCommonControlsEx(&icc);
 
-    if (owner_hwnd && !IsWindow(owner_hwnd))
-        owner_hwnd = NULL;
-
     wcsncpy(g_config_path_w, config_w, (sizeof(g_config_path_w) / sizeof(g_config_path_w[0])) - 1);
-    char *cfg_u8 = wide_to_utf8(config_w);
-    if (cfg_u8) {
-        strncpy(g_config_path_u8, cfg_u8, sizeof(g_config_path_u8) - 1);
-        free(cfg_u8);
-    }
+    win32_wide_to_utf8_buf(config_w, g_config_path_u8, sizeof(g_config_path_u8));
     ai_sub_config_load(g_config_path_u8, &g_cfg);
 
     if (tracks_w && tracks_w[0])
         g_track_count = parse_tracks_file(tracks_w, &g_tracks);
 
+    g_bg_brush = CreateSolidBrush(CLR_BG);
     WNDCLASSEXW wc = {0};
     wc.cbSize = sizeof(wc);
     wc.lpfnWndProc = gui_wnd_proc;
     wc.hInstance = GetModuleHandleW(NULL);
     wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
-    wc.hbrBackground = CreateSolidBrush(CLR_BG);
+    wc.hbrBackground = g_bg_brush;
     wc.lpszClassName = L"MpvAiSubSettingsWnd";
     RegisterClassExW(&wc);
 
-    g_dpi = query_window_dpi(owner_hwnd);
+    g_dpi = win32_query_window_dpi(owner_hwnd);
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
     DWORD ex_style = owner_hwnd ? 0 : WS_EX_TOOLWINDOW;
     RECT rc = { 0, 0, dpi_scale(544), dpi_scale(544) };
@@ -1167,39 +795,17 @@ static int run_gui_mode(const WCHAR *config_w, const WCHAR *tracks_w, HWND owner
     int win_w = rc.right - rc.left;
     int win_h = rc.bottom - rc.top;
 
-    int x = 0;
-    int y = 0;
-    RECT owner_rc;
-    if (owner_hwnd && GetWindowRect(owner_hwnd, &owner_rc)) {
-        x = owner_rc.left + ((owner_rc.right - owner_rc.left) - win_w) / 2;
-        y = owner_rc.top + ((owner_rc.bottom - owner_rc.top) - win_h) / 2;
-
-        HMONITOR hmon = MonitorFromWindow(owner_hwnd, MONITOR_DEFAULTTONEAREST);
-        MONITORINFO mi = {0};
-        mi.cbSize = sizeof(mi);
-        if (hmon && GetMonitorInfoW(hmon, &mi)) {
-            RECT work = mi.rcWork;
-            if (x + win_w > work.right)
-                x = work.right - win_w;
-            if (y + win_h > work.bottom)
-                y = work.bottom - win_h;
-            if (x < work.left)
-                x = work.left;
-            if (y < work.top)
-                y = work.top;
-        }
-    } else {
-        int scr_w = GetSystemMetrics(SM_CXSCREEN);
-        int scr_h = GetSystemMetrics(SM_CYSCREEN);
-        x = (scr_w - win_w) / 2;
-        y = (scr_h - win_h) / 2;
-    }
+    int x = 0, y = 0;
+    win32_calc_centered_pos(owner_hwnd, win_w, win_h, &x, &y);
 
     g_hwnd = CreateWindowExW(ex_style, wc.lpszClassName, L"AI 字幕翻译设置",
                              style, x, y, win_w, win_h,
                              owner_hwnd, NULL, GetModuleHandleW(NULL), NULL);
-    if (!g_hwnd)
+    if (!g_hwnd) {
+        if (g_bg_brush) { DeleteObject(g_bg_brush); g_bg_brush = NULL; }
+        free(g_tracks);
         return 1;
+    }
 
     ShowWindow(g_hwnd, SW_SHOW);
     UpdateWindow(g_hwnd);
@@ -1213,6 +819,7 @@ static int run_gui_mode(const WCHAR *config_w, const WCHAR *tracks_w, HWND owner
         }
     }
 
+    if (g_bg_brush) { DeleteObject(g_bg_brush); g_bg_brush = NULL; }
     free(g_tracks);
     if (g_exit_code == 10) {
         char out[64];
@@ -1223,50 +830,8 @@ static int run_gui_mode(const WCHAR *config_w, const WCHAR *tracks_w, HWND owner
 }
 
 /* ============================================================================
- * Windows Proxy Detection & WinHTTP / curl OpenAI Client
+ * WinHTTP / curl OpenAI Client
  * ========================================================================== */
-
-static bool detect_system_proxy_wide(WCHAR *out_proxy, size_t out_cap)
-{
-    out_proxy[0] = L'\0';
-    WINHTTP_CURRENT_USER_IE_PROXY_CONFIG ie_cfg = {0};
-    if (WinHttpGetIEProxyConfigForCurrentUser(&ie_cfg)) {
-        if (ie_cfg.lpszProxy && ie_cfg.lpszProxy[0]) {
-            wcsncpy(out_proxy, ie_cfg.lpszProxy, out_cap - 1);
-            out_proxy[out_cap - 1] = L'\0';
-        }
-        if (ie_cfg.lpszAutoConfigUrl) GlobalFree(ie_cfg.lpszAutoConfigUrl);
-        if (ie_cfg.lpszProxy) GlobalFree(ie_cfg.lpszProxy);
-        if (ie_cfg.lpszProxyBypass) GlobalFree(ie_cfg.lpszProxyBypass);
-        if (out_proxy[0])
-            return true;
-    }
-
-    HKEY hKey = NULL;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER,
-                      L"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings",
-                      0, KEY_READ, &hKey) == ERROR_SUCCESS) {
-        DWORD enabled = 0, sz = sizeof(enabled);
-        if (RegQueryValueExW(hKey, L"ProxyEnable", NULL, NULL, (LPBYTE)&enabled, &sz) == ERROR_SUCCESS && enabled) {
-            DWORD psz = (DWORD)(out_cap * sizeof(WCHAR));
-            if (RegQueryValueExW(hKey, L"ProxyServer", NULL, NULL, (LPBYTE)out_proxy, &psz) == ERROR_SUCCESS) {
-                out_proxy[out_cap - 1] = L'\0';
-            }
-        }
-        RegCloseKey(hKey);
-    }
-    return out_proxy[0] != L'\0';
-}
-
-static bool is_socks_proxy(const WCHAR *proxy)
-{
-    if (!proxy || !proxy[0])
-        return false;
-    return wcsstr(proxy, L"socks=") != NULL ||
-           wcsstr(proxy, L"socks5://") != NULL ||
-           wcsstr(proxy, L"socks4://") != NULL ||
-           wcsstr(proxy, L"SOCKS=") != NULL;
-}
 
 static bool build_endpoint_url(const char *base_url, char *out_url, size_t out_size)
 {
@@ -1339,21 +904,6 @@ static bool curl_socks_chat_request(const char *endpoint_url,
     fwrite(req_json, 1, req_len, fp);
     fclose(fp);
 
-    /* Normalize socks=host:port -> socks5h://host:port */
-    WCHAR proxy_norm[512] = {0};
-    const WCHAR *sp = wcsstr(socks_proxy, L"socks=");
-    if (sp) {
-        sp += 6;
-        const WCHAR *semi = wcschr(sp, L';');
-        size_t n = semi ? (size_t)(semi - sp) : wcslen(sp);
-        if (n > 480) n = 480;
-        WCHAR hostport[490] = {0};
-        wcsncpy(hostport, sp, n);
-        _snwprintf(proxy_norm, 511, L"socks5h://%s", hostport);
-    } else {
-        wcsncpy(proxy_norm, socks_proxy, 511);
-    }
-
     WCHAR *url_w = utf8_to_wide(endpoint_url);
     WCHAR *key_w = utf8_to_wide(api_key ? api_key : "");
     WCHAR cmd[4096];
@@ -1361,88 +911,55 @@ static bool curl_socks_chat_request(const char *endpoint_url,
         _snwprintf(cmd, 4095,
                    L"curl.exe -sS -X POST --proxy \"%s\" -H \"Content-Type: application/json\" "
                    L"-H \"Authorization: Bearer %s\" --data-binary \"@%s\" \"%s\"",
-                   proxy_norm, key_w, tmp_req, url_w ? url_w : L"");
+                   socks_proxy, key_w, tmp_req, url_w ? url_w : L"");
     } else {
         _snwprintf(cmd, 4095,
                    L"curl.exe -sS -X POST --proxy \"%s\" -H \"Content-Type: application/json\" "
                    L"--data-binary \"@%s\" \"%s\"",
-                   proxy_norm, tmp_req, url_w ? url_w : L"");
+                   socks_proxy, tmp_req, url_w ? url_w : L"");
     }
+    cmd[4095] = L'\0';
     free(url_w);
     free(key_w);
 
-    SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
-    HANDLE hRead = NULL, hWrite = NULL;
-    if (!CreatePipe(&hRead, &hWrite, &sa, 0)) {
-        DeleteFileW(tmp_req);
-        snprintf(err_msg, err_size, "创建代理通道失败");
-        return false;
-    }
-    SetHandleInformation(hRead, HANDLE_FLAG_INHERIT, 0);
-
-    STARTUPINFOW si = {0};
-    si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
-    si.wShowWindow = SW_HIDE;
-    si.hStdOutput = hWrite;
-    si.hStdError = hWrite;
-    PROCESS_INFORMATION pi = {0};
-
-    BOOL ok = CreateProcessW(NULL, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi);
-    CloseHandle(hWrite);
-    if (!ok) {
-        CloseHandle(hRead);
-        DeleteFileW(tmp_req);
+    char *raw = NULL;
+    size_t raw_len = 0;
+    BOOL ran = win32_run_hidden_cmd_capture(cmd, 300000, TRUE, &raw, &raw_len, NULL);
+    DeleteFileW(tmp_req);
+    if (!ran) {
         snprintf(err_msg, err_size, "启动系统 curl.exe 通过 SOCKS 代理请求失败");
         return false;
     }
 
-    StrBuf raw;
-    sb_init(&raw);
-    char buf[4096];
-    DWORD got = 0;
-    while (ReadFile(hRead, buf, sizeof(buf), &got, NULL) && got > 0)
-        sb_append(&raw, buf, got);
-
-    WaitForSingleObject(pi.hProcess, 300000);
-    CloseHandle(pi.hProcess);
-    CloseHandle(pi.hThread);
-    CloseHandle(hRead);
-    DeleteFileW(tmp_req);
-
     bool parsed = false;
-    if (raw.data && raw.len > 0) {
-        /* Try SSE lines first, then plain JSON response */
-        const char *p = raw.data;
+    if (raw && raw_len > 0) {
+        /* Try SSE lines first (ai_sub_parse_sse_chunk strips "data:" and ignores "[DONE]") */
         bool saw_sse = false;
+        char *p = raw;
         while (p && *p) {
-            const char *nl = strchr(p, '\n');
-            size_t llen = nl ? (size_t)(nl - p) : strlen(p);
-            while (llen > 0 && p[llen - 1] == '\r') llen--;
-            if (llen > 5 && strncmp(p, "data:", 5) == 0) {
+            char *nl = strchr(p, '\n');
+            char saved = nl ? *nl : '\0';
+            if (nl) *nl = '\0';
+            if (strncmp(p, "data:", 5) == 0) {
                 saw_sse = true;
-                char *line = (char *)malloc(llen + 1);
-                if (line) {
-                    memcpy(line, p, llen);
-                    line[llen] = '\0';
-                    const char *payload = line + 5;
-                    while (*payload == ' ') payload++;
-                    if (strcmp(payload, "[DONE]") != 0 && payload[0] == '{')
-                        ai_sub_parse_sse_chunk(payload, out_content, out_finish_reason, fr_size);
-                    free(line);
-                }
+                ai_sub_parse_sse_chunk(p, out_content, out_finish_reason, fr_size);
             }
-            p = nl ? nl + 1 : NULL;
+            if (nl) {
+                *nl = saved;
+                p = nl + 1;
+            } else {
+                p = NULL;
+            }
         }
         if (saw_sse && out_content->len > 0)
             parsed = true;
         else
-            parsed = ai_sub_parse_chat_response(raw.data, out_content, out_finish_reason, fr_size);
+            parsed = ai_sub_parse_chat_response(raw, out_content, out_finish_reason, fr_size);
     }
 
     if (!parsed)
         snprintf(err_msg, err_size, "通过 SOCKS 代理请求 API 失败或返回内容无效");
-    sb_free(&raw);
+    free(raw);
     return parsed;
 }
 
@@ -1527,8 +1044,9 @@ static bool winhttp_chat_request(const char *endpoint_url,
                                  size_t err_size)
 {
     WCHAR proxy_w[512] = {0};
-    bool has_proxy = use_proxy && detect_system_proxy_wide(proxy_w, 512);
-    if (has_proxy && is_socks_proxy(proxy_w) && !wcsstr(proxy_w, L"http=") && !wcsstr(proxy_w, L"https=")) {
+    WCHAR winhttp_proxy[512] = {0};
+    bool has_proxy = use_proxy && win32_read_system_proxy(proxy_w, 512);
+    if (has_proxy && win32_is_socks_proxy_w(proxy_w)) {
         return curl_socks_chat_request(endpoint_url, api_key, proxy_w, req_json, req_len,
                                        out_content, out_finish_reason, fr_size, err_msg, err_size);
     }
@@ -1557,8 +1075,11 @@ static bool winhttp_chat_request(const char *endpoint_url,
     DWORD access_type = WINHTTP_ACCESS_TYPE_NO_PROXY;
     LPCWSTR proxy_name = WINHTTP_NO_PROXY_NAME;
     if (has_proxy) {
-        access_type = WINHTTP_ACCESS_TYPE_NAMED_PROXY;
-        proxy_name = proxy_w;
+        win32_strip_proxy_scheme_for_winhttp(proxy_w, winhttp_proxy, 512);
+        if (winhttp_proxy[0]) {
+            access_type = WINHTTP_ACCESS_TYPE_NAMED_PROXY;
+            proxy_name = winhttp_proxy;
+        }
     }
 
     HINTERNET hSession = WinHttpOpen(L"mpv-ai-sub/1.0", access_type, proxy_name,
@@ -1568,8 +1089,7 @@ static bool winhttp_chat_request(const char *endpoint_url,
         return false;
     }
 
-    DWORD tls = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
-    WinHttpSetOption(hSession, WINHTTP_OPTION_SECURE_PROTOCOLS, &tls, sizeof(tls));
+    win32_set_winhttp_tls(hSession);
     WinHttpSetTimeouts(hSession, 30000, 30000, 60000, 300000);
 
     HINTERNET hConnect = WinHttpConnect(hSession, host, uc.nPort, 0);
@@ -1633,9 +1153,7 @@ static bool winhttp_chat_request(const char *endpoint_url,
     char chunk[8192];
     for (;;) {
         DWORD avail = 0;
-        if (!WinHttpQueryDataAvailable(hRequest, &avail))
-            break;
-        if (avail == 0)
+        if (!WinHttpQueryDataAvailable(hRequest, &avail) || avail == 0)
             break;
         while (avail > 0) {
             DWORD to_read = avail < sizeof(chunk) ? avail : (DWORD)sizeof(chunk);
@@ -1653,11 +1171,7 @@ static bool winhttp_chat_request(const char *endpoint_url,
                     if (c == '\n') {
                         if (line_buf.data && strncmp(line_buf.data, "data:", 5) == 0) {
                             saw_sse = true;
-                            const char *payload = line_buf.data + 5;
-                            while (*payload == ' ')
-                                payload++;
-                            if (strcmp(payload, "[DONE]") != 0 && payload[0] == '{') {
-                                ai_sub_parse_sse_chunk(payload, out_content, out_finish_reason, fr_size);
+                            if (ai_sub_parse_sse_chunk(line_buf.data, out_content, out_finish_reason, fr_size)) {
                                 size_t cur_lines = count_numbered_lines(out_content->data);
                                 if (cur_lines >= last_reported + 8 && total_entries > 0) {
                                     last_reported = cur_lines;
@@ -1733,17 +1247,26 @@ static bool is_target_traditional(const char *lang)
            strcmp(lang, "zh-Hant") == 0 || strcmp(lang, "zh-hant") == 0;
 }
 
-static bool try_local_opencc(SubDoc *doc, const char *target_lang, const char *dict_dir_u8,
-                             const char *out_path_u8, bool bilingual, bool preserve_ass,
-                             char *err_msg, size_t err_size)
+static bool can_use_local_opencc(const SubDoc *doc, const char *target_lang, bool *out_want_sc)
 {
     bool want_sc = is_target_simplified(target_lang);
     bool want_tc = is_target_traditional(target_lang);
     if (!want_sc && !want_tc)
         return false;
-
     ZhScript src = ai_sub_detect_zh_script(doc);
     if (src != ZH_SCRIPT_SIMPLIFIED && src != ZH_SCRIPT_TRADITIONAL)
+        return false;
+    if (out_want_sc)
+        *out_want_sc = want_sc;
+    return true;
+}
+
+static bool try_local_opencc(SubDoc *doc, const char *target_lang, const char *dict_dir_u8,
+                             const char *out_path_u8, bool bilingual, bool preserve_ass,
+                             char *err_msg, size_t err_size)
+{
+    bool want_sc = false;
+    if (!can_use_local_opencc(doc, target_lang, &want_sc))
         return false;
 
     const char *phrases_file = want_sc ? "TSPhrases.txt" : "STPhrases.txt";
@@ -1818,6 +1341,9 @@ static int run_translate_mode(const WCHAR *config_w, const WCHAR *input_w,
                               int window_before, int window_after,
                               const WCHAR *cache_w, const WCHAR *progress_file_w)
 {
+    int rc = 1;
+    SubDoc doc = {0};
+    char *raw = NULL;
     char *cfg_u8 = wide_to_utf8(config_w);
     char *in_u8 = wide_to_utf8(input_w);
     char *out_u8 = wide_to_utf8(output_w);
@@ -1826,8 +1352,7 @@ static int run_translate_mode(const WCHAR *config_w, const WCHAR *input_w,
 
     if (!cfg_u8 || !in_u8 || !out_u8) {
         emit_error("参数不完整");
-        free(cfg_u8); free(in_u8); free(out_u8); free(title_u8); free(dict_u8);
-        return 1;
+        goto cleanup;
     }
 
     AiSubConfig cfg;
@@ -1836,41 +1361,32 @@ static int run_translate_mode(const WCHAR *config_w, const WCHAR *input_w,
     bool bilingual = (strcmp(cfg.output_mode, "bilingual") == 0);
 
     size_t raw_len = 0;
-    char *raw = read_file_wide(input_w, &raw_len);
+    raw = read_file_wide(input_w, &raw_len);
     if (!raw || raw_len == 0) {
         emit_error("无法读取待翻译的字幕文件");
-        free(raw); free(cfg_u8); free(in_u8); free(out_u8); free(title_u8); free(dict_u8);
-        return 1;
+        goto cleanup;
     }
 
-    SubDoc doc = {0};
     if (!sub_doc_parse_buffer(raw, raw_len, in_u8, &doc) || doc.count == 0) {
         emit_error("字幕解析失败或没有可翻译的对白条目");
-        sub_doc_free(&doc);
-        free(raw); free(cfg_u8); free(in_u8); free(out_u8); free(title_u8); free(dict_u8);
-        return 1;
+        goto cleanup;
     }
     free(raw);
+    raw = NULL;
 
     ensure_parent_dir_wide(output_w);
 
     /* 1. Fast local OpenCC path for Simplified <-> Traditional Chinese (ZERO API calls) */
     if (window_mode) {
-        bool want_sc = is_target_simplified(target_lang);
-        bool want_tc = is_target_traditional(target_lang);
-        ZhScript src_script = ai_sub_detect_zh_script(&doc);
-        if ((want_sc || want_tc) &&
-            (src_script == ZH_SCRIPT_SIMPLIFIED || src_script == ZH_SCRIPT_TRADITIONAL)) {
+        if (can_use_local_opencc(&doc, target_lang, NULL)) {
             write_stdout_utf8("LOCAL_FAST\n");
-            sub_doc_free(&doc);
-            free(cfg_u8); free(in_u8); free(out_u8); free(title_u8); free(dict_u8);
-            return 0;
+            rc = 0;
+            goto cleanup;
         }
         if (doc.count <= 20) {
             write_stdout_utf8("SKIP_SHORT\n");
-            sub_doc_free(&doc);
-            free(cfg_u8); free(in_u8); free(out_u8); free(title_u8); free(dict_u8);
-            return 0;
+            rc = 0;
+            goto cleanup;
         }
     }
 
@@ -1878,34 +1394,28 @@ static int run_translate_mode(const WCHAR *config_w, const WCHAR *input_w,
     if (!window_mode &&
         try_local_opencc(&doc, target_lang, dict_u8 ? dict_u8 : "", out_u8,
                          bilingual, cfg.preserve_ass_styles, err_msg, sizeof(err_msg))) {
-        sub_doc_free(&doc);
-        int rc = 0;
         if (err_msg[0]) {
             emit_error(err_msg);
-            rc = 1;
         } else {
             char done_line[MAX_PATH * 4 + 32];
             snprintf(done_line, sizeof(done_line), "DONE\t%s\n", out_u8);
             write_stdout_utf8(done_line);
+            rc = 0;
         }
-        free(cfg_u8); free(in_u8); free(out_u8); free(title_u8); free(dict_u8);
-        return rc;
+        goto cleanup;
     }
 
     /* 2. OpenAI-compatible API endpoint & key check */
     char endpoint[640] = {0};
     if (!build_endpoint_url(cfg.api_base_url, endpoint, sizeof(endpoint))) {
         emit_error("API Base URL 无效");
-        sub_doc_free(&doc);
-        free(cfg_u8); free(in_u8); free(out_u8); free(title_u8); free(dict_u8);
-        return 1;
+        goto cleanup;
     }
 
     if (!cfg.api_key[0] && !is_local_endpoint(endpoint)) {
         write_stdout_utf8("NEED_CONFIG\n");
-        sub_doc_free(&doc);
-        free(cfg_u8); free(in_u8); free(out_u8); free(title_u8); free(dict_u8);
-        return 3;
+        rc = 3;
+        goto cleanup;
     }
 
     /* 2a. Lookahead Preview Window Mode: [center - before, center + after] with 5-line context chaining */
@@ -1941,28 +1451,23 @@ static int run_translate_mode(const WCHAR *config_w, const WCHAR *input_w,
                                            true, 5, &req_json)) {
                 sb_free(&req_json);
                 emit_error("构造预览翻译请求失败");
-                sub_doc_free(&doc);
-                free(cfg_u8); free(in_u8); free(out_u8); free(title_u8); free(dict_u8);
-                return 1;
+                goto cleanup;
             }
 
             StrBuf ai_content;
             sb_init(&ai_content);
-            char finish_reason[64] = {0};
             err_msg[0] = '\0';
             bool ok = winhttp_chat_request(endpoint, cfg.api_key, cfg.use_proxy,
                                            req_json.data, req_json.len,
                                            hi - req_lo, 0, NULL,
-                                           &ai_content, finish_reason, sizeof(finish_reason),
+                                           &ai_content, NULL, 0,
                                            err_msg, sizeof(err_msg));
             sb_free(&req_json);
 
             if (!ok) {
                 sb_free(&ai_content);
                 emit_error(err_msg[0] ? err_msg : "预览翻译请求失败");
-                sub_doc_free(&doc);
-                free(cfg_u8); free(in_u8); free(out_u8); free(title_u8); free(dict_u8);
-                return 1;
+                goto cleanup;
             }
 
             ai_sub_apply_numbered_translations(&doc, ai_content.data);
@@ -1974,9 +1479,7 @@ static int run_translate_mode(const WCHAR *config_w, const WCHAR *input_w,
 
         if (!sub_doc_write_atomic(&doc, out_u8, bilingual, cfg.preserve_ass_styles)) {
             emit_error("写入预览字幕文件失败");
-            sub_doc_free(&doc);
-            free(cfg_u8); free(in_u8); free(out_u8); free(title_u8); free(dict_u8);
-            return 1;
+            goto cleanup;
         }
 
         /* Compute contiguous translated coverage around center */
@@ -1993,10 +1496,8 @@ static int run_translate_mode(const WCHAR *config_w, const WCHAR *input_w,
         snprintf(preview_line, sizeof(preview_line), "PREVIEW\t%s\t%lld\t%lld\n",
                  out_u8, (long long)cov_start, (long long)cov_end);
         write_stdout_utf8(preview_line);
-
-        sub_doc_free(&doc);
-        free(cfg_u8); free(in_u8); free(out_u8); free(title_u8); free(dict_u8);
-        return 0;
+        rc = 0;
+        goto cleanup;
     }
 
     /* 2b. Full-subtitle single-pass context translation with live SSE incremental flush */
@@ -2022,9 +1523,7 @@ static int run_translate_mode(const WCHAR *config_w, const WCHAR *input_w,
                                        true, ctx_count, &req_json)) {
             sb_free(&req_json);
             emit_error("构造 AI 翻译请求失败");
-            sub_doc_free(&doc);
-            free(cfg_u8); free(in_u8); free(out_u8); free(title_u8); free(dict_u8);
-            return 1;
+            goto cleanup;
         }
 
         StrBuf ai_content;
@@ -2042,9 +1541,7 @@ static int run_translate_mode(const WCHAR *config_w, const WCHAR *input_w,
         if (!ok) {
             sb_free(&ai_content);
             emit_error(err_msg[0] ? err_msg : "AI 翻译请求失败");
-            sub_doc_free(&doc);
-            free(cfg_u8); free(in_u8); free(out_u8); free(title_u8); free(dict_u8);
-            return 1;
+            goto cleanup;
         }
 
         size_t applied = ai_sub_apply_numbered_translations(&doc, ai_content.data);
@@ -2072,19 +1569,24 @@ static int run_translate_mode(const WCHAR *config_w, const WCHAR *input_w,
 
     if (!sub_doc_write_atomic(&doc, out_u8, bilingual, cfg.preserve_ass_styles)) {
         emit_error("写入译文字幕文件失败");
-        sub_doc_free(&doc);
-        free(cfg_u8); free(in_u8); free(out_u8); free(title_u8); free(dict_u8);
-        return 1;
+        goto cleanup;
     }
 
     emit_progress(100, "AI 字幕翻译完成");
     char done_line[MAX_PATH * 4 + 32];
     snprintf(done_line, sizeof(done_line), "DONE\t%s\n", out_u8);
     write_stdout_utf8(done_line);
+    rc = 0;
 
+cleanup:
     sub_doc_free(&doc);
-    free(cfg_u8); free(in_u8); free(out_u8); free(title_u8); free(dict_u8);
-    return 0;
+    free(raw);
+    free(cfg_u8);
+    free(in_u8);
+    free(out_u8);
+    free(title_u8);
+    free(dict_u8);
+    return rc;
 }
 
 /* ============================================================================
@@ -2126,7 +1628,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmdLine, int nCmdSh
         } else if (wcscmp(argv[i], L"--tracks") == 0 && i + 1 < argc) {
             tracks_w = argv[++i];
         } else if (wcscmp(argv[i], L"--owner-hwnd") == 0 && i + 1 < argc) {
-            owner_hwnd = (HWND)(uintptr_t)_wcstoui64(argv[++i], NULL, 10);
+            owner_hwnd = win32_parse_owner_hwnd(argv[++i]);
         } else if (wcscmp(argv[i], L"--input") == 0 && i + 1 < argc) {
             input_w = argv[++i];
         } else if (wcscmp(argv[i], L"--output") == 0 && i + 1 < argc) {
@@ -2138,10 +1640,6 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmdLine, int nCmdSh
         } else if (wcscmp(argv[i], L"--window-ms") == 0 && i + 1 < argc) {
             window_mode = true;
             window_ms = _wcstoi64(argv[++i], NULL, 10);
-        } else if (wcscmp(argv[i], L"--window-radius") == 0 && i + 1 < argc) {
-            int r = _wtoi(argv[++i]);
-            window_before = r;
-            window_after = r;
         } else if (wcscmp(argv[i], L"--window-before") == 0 && i + 1 < argc) {
             window_before = _wtoi(argv[++i]);
         } else if (wcscmp(argv[i], L"--window-after") == 0 && i + 1 < argc) {
@@ -2152,9 +1650,6 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmdLine, int nCmdSh
             progress_file_w = argv[++i];
         }
     }
-
-    if (owner_hwnd && !IsWindow(owner_hwnd))
-        owner_hwnd = NULL;
 
     int rc = 1;
     if (mode_gui && config_w) {

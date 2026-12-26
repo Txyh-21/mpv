@@ -15,7 +15,10 @@ mod updater;
 mod win32;
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
     let exit_code = match args.first().map(|s| s.as_str()) {
         Some("dialog") => dialog::run(&args[1..]),
         Some("updater") => updater::run(&args[1..]),

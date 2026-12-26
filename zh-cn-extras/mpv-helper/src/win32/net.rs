@@ -1,37 +1,35 @@
 //! Shared Windows networking primitives:
-//! - Reading Windows HKCU system proxy settings
-//! - WinHTTP RAII handle wrappers + TLS 1.2/1.3 enablement
-//! - Hidden subprocess capture (used only for SOCKS proxy delegation to system curl.exe)
+//! - Reading Windows IE/HKCU system proxy settings (with `socks5h://` remote DNS)
+//! - WinHTTP RAII handle wrappers + TLS 1.2/1.3 enablement + error-propagating chunk reader
+//! - Safe `std::process::Command` `curl.exe` execution (used only for SOCKS proxy fallback)
 
+use std::io::Read;
+use std::os::windows::process::CommandExt;
+use std::process::{Command, Stdio};
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, SetHandleInformation, ERROR_INSUFFICIENT_BUFFER, HANDLE,
-    HANDLE_FLAG_INHERIT,
-};
+use windows_sys::Win32::Foundation::{GetLastError, GlobalFree, ERROR_INSUFFICIENT_BUFFER};
 use windows_sys::Win32::Networking::WinHttp::{
-    WinHttpCloseHandle, WinHttpConnect, WinHttpCrackUrl, WinHttpOpen, WinHttpOpenRequest,
+    WinHttpAddRequestHeaders, WinHttpCloseHandle, WinHttpConnect, WinHttpCrackUrl,
+    WinHttpGetIEProxyConfigForCurrentUser, WinHttpOpen, WinHttpOpenRequest,
     WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
     WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts, URL_COMPONENTS,
-    WINHTTP_ACCESS_TYPE_NAMED_PROXY, WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_DISABLE_REDIRECTS,
+    WINHTTP_ACCESS_TYPE_NAMED_PROXY, WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_ADDREQ_FLAG_ADD,
+    WINHTTP_ADDREQ_FLAG_REPLACE, WINHTTP_CURRENT_USER_IE_PROXY_CONFIG, WINHTTP_DISABLE_REDIRECTS,
     WINHTTP_FLAG_SECURE, WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2, WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3,
-    WINHTTP_INTERNET_SCHEME_HTTPS, WINHTTP_OPTION_DISABLE_FEATURE, WINHTTP_OPTION_SECURE_PROTOCOLS,
-    WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_LOCATION,
-    WINHTTP_QUERY_STATUS_CODE,
+    WINHTTP_INTERNET_SCHEME_HTTP, WINHTTP_INTERNET_SCHEME_HTTPS, WINHTTP_OPTION_DISABLE_FEATURE,
+    WINHTTP_OPTION_SECURE_PROTOCOLS, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_CONTENT_RANGE,
+    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_LOCATION, WINHTTP_QUERY_STATUS_CODE,
 };
-use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
-use windows_sys::Win32::Storage::FileSystem::ReadFile;
-use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Registry::{
-    RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY_CURRENT_USER, KEY_READ, REG_DWORD, REG_SZ,
+    RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY_CURRENT_USER, KEY_READ, REG_DWORD,
+    REG_EXPAND_SZ, REG_SZ,
 };
-use windows_sys::Win32::System::Threading::{
-    CreateProcessW, GetExitCodeProcess, WaitForSingleObject, CREATE_NO_WINDOW,
-    PROCESS_INFORMATION, STARTF_USESHOWWINDOW, STARTF_USESTDHANDLES, STARTUPINFOW,
-};
-use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
+use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
-use super::{from_wide_slice, to_wide};
+use super::{from_wide_ptr, from_wide_slice, to_wide};
 
 /// RAII wrapper for WinHTTP `HINTERNET` handles.
 pub struct WinHttpHandle(pub *mut core::ffi::c_void);
@@ -47,9 +45,86 @@ impl Drop for WinHttpHandle {
     }
 }
 
-/// Reads the Windows HKCU Internet Settings proxy if `ProxyEnable == 1`.
+fn parse_proxy_setting(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+
+    // Handle "http=127.0.0.1:7890;https=127.0.0.1:7890;socks=127.0.0.1:7891" format
+    let chosen = if s.contains('=') {
+        let mut https_val = None;
+        let mut http_val = None;
+        let mut socks_val = None;
+        for part in s.split(';') {
+            let p = part.trim();
+            if let Some((k, v)) = p.split_once('=') {
+                let k = k.trim();
+                let v = v.trim();
+                if v.is_empty() {
+                    continue;
+                }
+                if k.eq_ignore_ascii_case("https") {
+                    https_val = Some(v);
+                } else if k.eq_ignore_ascii_case("http") {
+                    http_val = Some(v);
+                } else if k.eq_ignore_ascii_case("socks") {
+                    socks_val = Some(v);
+                }
+            }
+        }
+        if let Some(v) = https_val.or(http_val) {
+            v.to_string()
+        } else if let Some(v) = socks_val {
+            if v.contains("://") {
+                v.to_string()
+            } else {
+                // Use socks5h:// so DNS resolves through the proxy (prevents local DNS poisoning).
+                format!("socks5h://{v}")
+            }
+        } else {
+            return None;
+        }
+    } else {
+        s.to_string()
+    };
+
+    let chosen = chosen.trim().to_string();
+    if chosen.is_empty() {
+        None
+    } else {
+        Some(chosen)
+    }
+}
+
+/// Reads the Windows IE/HKCU system proxy if enabled.
 pub fn read_system_proxy() -> Option<String> {
     unsafe {
+        // Primary: WinHttpGetIEProxyConfigForCurrentUser
+        let mut ie_cfg: WINHTTP_CURRENT_USER_IE_PROXY_CONFIG = std::mem::zeroed();
+        if WinHttpGetIEProxyConfigForCurrentUser(&mut ie_cfg) != 0 {
+            let proxy_str = if !ie_cfg.lpszProxy.is_null() {
+                Some(from_wide_ptr(ie_cfg.lpszProxy))
+            } else {
+                None
+            };
+            if !ie_cfg.lpszAutoConfigUrl.is_null() {
+                GlobalFree(ie_cfg.lpszAutoConfigUrl as *mut _);
+            }
+            if !ie_cfg.lpszProxy.is_null() {
+                GlobalFree(ie_cfg.lpszProxy as *mut _);
+            }
+            if !ie_cfg.lpszProxyBypass.is_null() {
+                GlobalFree(ie_cfg.lpszProxyBypass as *mut _);
+            }
+            if let Some(ref s) = proxy_str {
+                if let Some(parsed) = parse_proxy_setting(s) {
+                    return Some(parsed);
+                }
+            }
+        }
+
+        // Fallback: HKCU Internet Settings registry
         let subkey = to_wide("Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings");
         let mut hkey = null_mut();
         if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey) != 0 {
@@ -87,62 +162,16 @@ pub fn read_system_proxy() -> Option<String> {
             raw.as_mut_ptr() as *mut u8,
             &mut raw_bytes,
         ) == 0
-            && reg_type == REG_SZ
+            && (reg_type == REG_SZ || reg_type == REG_EXPAND_SZ)
             && raw_bytes > 0;
         RegCloseKey(hkey);
 
         if !got {
             return None;
         }
-        let s = from_wide_slice(&raw);
-        let s = s.trim();
-        if s.is_empty() {
-            return None;
-        }
-
-        // Handle "http=127.0.0.1:7890;https=127.0.0.1:7890" format
-        let chosen = if s.contains('=') {
-            let mut https_val = None;
-            let mut http_val = None;
-            let mut socks_val = None;
-            for part in s.split(';') {
-                let p = part.trim();
-                if let Some((k, v)) = p.split_once('=') {
-                    let k = k.trim();
-                    let v = v.trim();
-                    if v.is_empty() {
-                        continue;
-                    }
-                    if k.eq_ignore_ascii_case("https") {
-                        https_val = Some(v);
-                    } else if k.eq_ignore_ascii_case("http") {
-                        http_val = Some(v);
-                    } else if k.eq_ignore_ascii_case("socks") {
-                        socks_val = Some(v);
-                    }
-                }
-            }
-            if let Some(v) = https_val.or(http_val) {
-                v.to_string()
-            } else if let Some(v) = socks_val {
-                if v.contains("://") {
-                    v.to_string()
-                } else {
-                    format!("socks5://{v}")
-                }
-            } else {
-                return None;
-            }
-        } else {
-            s.to_string()
-        };
-
-        let chosen = chosen.trim().to_string();
-        if chosen.is_empty() {
-            None
-        } else {
-            Some(chosen)
-        }
+        let wide_len = (raw_bytes as usize / 2).min(raw.len());
+        let s = from_wide_slice(&raw[..wide_len]);
+        parse_proxy_setting(&s)
     }
 }
 
@@ -163,7 +192,7 @@ pub fn strip_proxy_scheme_for_winhttp(proxy: &str) -> String {
             break;
         }
     }
-    s.trim_end_matches('/').to_string()
+    s.trim_end_matches(['/', '\\']).to_string()
 }
 
 /// Resolves effective proxy given `use_proxy` and optional custom `proxy_url`.
@@ -267,7 +296,13 @@ pub fn crack_url(url: &str) -> Option<CrackedUrl> {
     if unsafe { WinHttpCrackUrl(url_w.as_ptr(), 0, 0, &mut uc) } == 0 {
         return None;
     }
+    if uc.nScheme != WINHTTP_INTERNET_SCHEME_HTTP && uc.nScheme != WINHTTP_INTERNET_SCHEME_HTTPS {
+        return None;
+    }
     let host = from_wide_slice(&host_buf);
+    if host.is_empty() {
+        return None;
+    }
     let mut path = from_wide_slice(&path_buf);
     let extra = from_wide_slice(&extra_buf);
     if path.is_empty() {
@@ -282,10 +317,17 @@ pub fn crack_url(url: &str) -> Option<CrackedUrl> {
     })
 }
 
+pub enum ReadChunkError<E> {
+    WinHttp(u32),
+    Callback(E),
+}
+
+/// WinHTTP request wrapper. Fields are declared child-before-parent so `Drop` closes
+/// `request`, then `_connect`, then `_session`.
 pub struct WinHttpRequest {
-    _session: WinHttpHandle,
-    _connect: WinHttpHandle,
     pub request: WinHttpHandle,
+    _connect: WinHttpHandle,
+    _session: WinHttpHandle,
 }
 
 impl WinHttpRequest {
@@ -345,10 +387,27 @@ impl WinHttpRequest {
         }
 
         Ok(Self {
-            _session: session,
-            _connect: connect,
             request,
+            _connect: connect,
+            _session: session,
         })
+    }
+
+    pub fn add_headers(&self, headers: &str) -> Result<(), u32> {
+        let hdr_w = to_wide(headers);
+        let ok = unsafe {
+            WinHttpAddRequestHeaders(
+                self.request.0,
+                hdr_w.as_ptr(),
+                u32::MAX,
+                WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE,
+            )
+        };
+        if ok == 0 {
+            Err(unsafe { GetLastError() })
+        } else {
+            Ok(())
+        }
     }
 
     pub fn send(&self, headers: Option<&str>, body: &[u8]) -> Result<(), u32> {
@@ -398,54 +457,24 @@ impl WinHttpRequest {
         code
     }
 
-    pub fn content_length(&self) -> Option<u64> {
+    fn query_string_header(&self, info_level: u32, max_bytes: u32) -> Option<String> {
         let mut bytes: u32 = 0;
         unsafe {
             WinHttpQueryHeaders(
                 self.request.0,
-                WINHTTP_QUERY_CONTENT_LENGTH,
+                info_level,
                 null(),
                 null_mut(),
                 &mut bytes,
                 null_mut(),
             );
-            if GetLastError() != ERROR_INSUFFICIENT_BUFFER || bytes == 0 || bytes > 128 {
+            if GetLastError() != ERROR_INSUFFICIENT_BUFFER || bytes == 0 || bytes > max_bytes {
                 return None;
             }
             let mut buf = vec![0u16; (bytes as usize / 2) + 1];
             if WinHttpQueryHeaders(
                 self.request.0,
-                WINHTTP_QUERY_CONTENT_LENGTH,
-                null(),
-                buf.as_mut_ptr() as *mut _,
-                &mut bytes,
-                null_mut(),
-            ) == 0
-            {
-                return None;
-            }
-            from_wide_slice(&buf).trim().parse::<u64>().ok()
-        }
-    }
-
-    pub fn location_header(&self) -> Option<String> {
-        let mut bytes: u32 = 0;
-        unsafe {
-            WinHttpQueryHeaders(
-                self.request.0,
-                WINHTTP_QUERY_LOCATION,
-                null(),
-                null_mut(),
-                &mut bytes,
-                null_mut(),
-            );
-            if GetLastError() != ERROR_INSUFFICIENT_BUFFER || bytes == 0 || bytes > 16384 {
-                return None;
-            }
-            let mut buf = vec![0u16; (bytes as usize / 2) + 1];
-            if WinHttpQueryHeaders(
-                self.request.0,
-                WINHTTP_QUERY_LOCATION,
+                info_level,
                 null(),
                 buf.as_mut_ptr() as *mut _,
                 &mut bytes,
@@ -463,15 +492,34 @@ impl WinHttpRequest {
         }
     }
 
-    /// Reads response chunks via a callback `on_chunk(&[u8]) -> Result<bool, E>` (return false to abort).
-    pub fn read_chunks<E, F>(&self, mut on_chunk: F) -> Result<(), E>
+    pub fn content_length(&self) -> Option<u64> {
+        self.query_string_header(WINHTTP_QUERY_CONTENT_LENGTH, 128)?
+            .trim()
+            .parse::<u64>()
+            .ok()
+    }
+
+    pub fn content_range(&self) -> Option<String> {
+        self.query_string_header(WINHTTP_QUERY_CONTENT_RANGE, 256)
+    }
+
+    pub fn location_header(&self) -> Option<String> {
+        self.query_string_header(WINHTTP_QUERY_LOCATION, 16384)
+    }
+
+    /// Reads response chunks via a callback `on_chunk(&[u8]) -> Result<bool, E>` (return false to stop cleanly).
+    /// Propagates WinHTTP network/timeout errors instead of silently treating them as EOF.
+    pub fn read_chunks<E, F>(&self, mut on_chunk: F) -> Result<(), ReadChunkError<E>>
     where
         F: FnMut(&[u8]) -> Result<bool, E>,
     {
         let mut buf = [0u8; 16384];
         loop {
             let mut avail: u32 = 0;
-            if unsafe { WinHttpQueryDataAvailable(self.request.0, &mut avail) } == 0 || avail == 0 {
+            if unsafe { WinHttpQueryDataAvailable(self.request.0, &mut avail) } == 0 {
+                return Err(ReadChunkError::WinHttp(unsafe { GetLastError() }));
+            }
+            if avail == 0 {
                 break;
             }
             while avail > 0 {
@@ -480,96 +528,173 @@ impl WinHttpRequest {
                 if unsafe {
                     WinHttpReadData(self.request.0, buf.as_mut_ptr() as *mut _, to_read, &mut got)
                 } == 0
-                    || got == 0
                 {
+                    return Err(ReadChunkError::WinHttp(unsafe { GetLastError() }));
+                }
+                if got == 0 {
                     break;
                 }
-                avail -= got;
-                if !on_chunk(&buf[..got as usize])? {
-                    return Ok(());
+                avail = avail.saturating_sub(got);
+                match on_chunk(&buf[..got as usize]) {
+                    Ok(true) => {}
+                    Ok(false) => return Ok(()),
+                    Err(e) => return Err(ReadChunkError::Callback(e)),
                 }
             }
         }
         Ok(())
     }
 
-    pub fn read_all(&self) -> Vec<u8> {
+    pub fn read_all(&self) -> Result<Vec<u8>, u32> {
         let mut out = Vec::new();
-        let _ = self.read_chunks::<(), _>(|c| {
+        match self.read_chunks::<(), _>(|c| {
             out.extend_from_slice(c);
             Ok(true)
-        });
-        out
+        }) {
+            Ok(()) => Ok(out),
+            Err(ReadChunkError::WinHttp(code)) => Err(code),
+            Err(ReadChunkError::Callback(())) => Ok(out),
+        }
     }
 }
 
-/// Runs a hidden command (e.g. system `curl.exe` for SOCKS proxy) and captures stdout.
-pub fn run_hidden_cmd_capture(
-    cmd: &str,
+/// Runs `curl.exe` hidden with safe OS argv quoting, capturing stdout (and optionally stderr)
+/// with a hard wall-clock deadline so a hung proxy cannot block forever.
+pub fn run_curl_capture(
+    args: &[&str],
     timeout_ms: u32,
     capture_stderr: bool,
-) -> Option<(Vec<u8>, u32)> {
-    unsafe {
-        let mut sa = SECURITY_ATTRIBUTES {
-            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: null_mut(),
-            bInheritHandle: 1,
-        };
-        let (mut rd, mut wr): (HANDLE, HANDLE) = (null_mut(), null_mut());
-        if CreatePipe(&mut rd, &mut wr, &mut sa, 0) == 0 {
-            return None;
+) -> Option<(Vec<u8>, i32)> {
+    let mut cmd = Command::new("curl.exe");
+    cmd.creation_flags(CREATE_NO_WINDOW)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(if capture_stderr {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        });
+
+    let mut child = cmd.spawn().ok()?;
+    let stdout = child.stdout.take()?;
+    let stderr = child.stderr.take();
+
+    let out_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut reader = stdout;
+        let _ = reader.read_to_end(&mut buf);
+        buf
+    });
+    let err_handle = stderr.map(|mut s| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = s.read_to_end(&mut buf);
+            buf
+        })
+    });
+
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
         }
-        SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+    };
 
-        let mut si: STARTUPINFOW = std::mem::zeroed();
-        si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
-        si.dwFlags = STARTF_USESHOWWINDOW | STARTF_USESTDHANDLES;
-        si.wShowWindow = SW_HIDE as u16;
-        si.hStdOutput = wr;
-        si.hStdError = if capture_stderr { wr } else { null_mut() };
-
-        let mut cmd_w = to_wide(cmd);
-        let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
-        let ok = CreateProcessW(
-            null(),
-            cmd_w.as_mut_ptr(),
-            null(),
-            null(),
-            1,
-            CREATE_NO_WINDOW,
-            null(),
-            null(),
-            &si,
-            &mut pi,
-        );
-        CloseHandle(wr);
-        if ok == 0 {
-            CloseHandle(rd);
-            return None;
-        }
-
-        let mut out = Vec::new();
-        let mut chunk = [0u8; 4096];
-        let mut got: u32 = 0;
-        while ReadFile(
-            rd,
-            chunk.as_mut_ptr(),
-            chunk.len() as u32,
-            &mut got,
-            null_mut(),
-        ) != 0
-            && got > 0
-        {
-            out.extend_from_slice(&chunk[..got as usize]);
-        }
-
-        WaitForSingleObject(pi.hProcess, timeout_ms);
-        let mut exit_code: u32 = 1;
-        GetExitCodeProcess(pi.hProcess, &mut exit_code);
-
-        CloseHandle(rd);
-        CloseHandle(pi.hThread);
-        CloseHandle(pi.hProcess);
-        Some((out, exit_code))
+    let mut out = out_handle.join().unwrap_or_default();
+    if let Some(eh) = err_handle {
+        let err_bytes = eh.join().unwrap_or_default();
+        out.extend_from_slice(&err_bytes);
     }
+
+    let st = status?;
+    Some((out, st.code().unwrap_or(1)))
+}
+
+/// Runs `curl.exe` hidden for long-running downloads with cancellation + periodic tick callback.
+pub fn run_curl_cancellable<F>(
+    args: &[&str],
+    cancel: &AtomicBool,
+    timeout_ms: u32,
+    mut on_tick: F,
+) -> Result<i32, String>
+where
+    F: FnMut(),
+{
+    let mut cmd = Command::new("curl.exe");
+    cmd.creation_flags(CREATE_NO_WINDOW)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("无法启动系统 curl.exe（SOCKS 代理回退）：{e}"))?;
+    let stderr = child.stderr.take();
+    let err_handle = stderr.map(|mut s| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = s.read_to_end(&mut buf);
+            String::from_utf8_lossy(&buf).trim().to_string()
+        })
+    });
+
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
+    let mut cancelled = false;
+    let mut timed_out = false;
+    let exit_code = loop {
+        on_tick();
+        if cancel.load(Ordering::Relaxed) {
+            cancelled = true;
+            let _ = child.kill();
+            let _ = child.wait();
+            break -1;
+        }
+        match child.try_wait() {
+            Ok(Some(st)) => break st.code().unwrap_or(1),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    timed_out = true;
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break -1;
+                }
+                std::thread::sleep(Duration::from_millis(150));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("等待 curl.exe 失败：{e}"));
+            }
+        }
+    };
+
+    let err_msg = err_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    if cancelled {
+        return Err("已取消下载，已保留已下载部分，下次可断点续传。".to_string());
+    }
+    if timed_out {
+        return Err("通过 SOCKS 代理下载超时，已保留进度，下次可断点续传。".to_string());
+    }
+    if exit_code != 0 && !err_msg.is_empty() {
+        return Err(format!("SOCKS 代理下载失败 (curl 退出码 {exit_code})：{err_msg}"));
+    }
+    Ok(exit_code)
 }

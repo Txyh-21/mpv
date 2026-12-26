@@ -81,7 +81,7 @@ pub fn parse_timecode_ms(s: &str) -> i64 {
         }
         let mut v = 0i64;
         while i < bytes.len() && bytes[i].is_ascii_digit() {
-            v = v * 10 + (bytes[i] - b'0') as i64;
+            v = v.saturating_mul(10).saturating_add((bytes[i] - b'0') as i64);
             i += 1;
         }
         nums[ncount] = v;
@@ -99,23 +99,27 @@ pub fn parse_timecode_ms(s: &str) -> i64 {
         let mut digits = 0;
         let mut f = 0i64;
         while i < bytes.len() && bytes[i].is_ascii_digit() && digits < 3 {
-            f = f * 10 + (bytes[i] - b'0') as i64;
+            f = f.saturating_mul(10).saturating_add((bytes[i] - b'0') as i64);
             digits += 1;
             i += 1;
         }
         frac_ms = match digits {
-            1 => f * 100,
-            2 => f * 10, // ASS centiseconds
+            1 => f.saturating_mul(100),
+            2 => f.saturating_mul(10), // ASS centiseconds
             _ => f,
         };
     }
 
-    match ncount {
-        3 => ((nums[0] * 3600 + nums[1] * 60 + nums[2]) * 1000) + frac_ms,
-        2 => ((nums[0] * 60 + nums[1]) * 1000) + frac_ms,
-        1 => nums[0] * 1000 + frac_ms,
-        _ => 0,
-    }
+    let secs = match ncount {
+        3 => nums[0]
+            .saturating_mul(3600)
+            .saturating_add(nums[1].saturating_mul(60))
+            .saturating_add(nums[2]),
+        2 => nums[0].saturating_mul(60).saturating_add(nums[1]),
+        1 => nums[0],
+        _ => return 0,
+    };
+    secs.saturating_mul(1000).saturating_add(frac_ms)
 }
 
 /// Strips inline ASS `{...}` override blocks and extracts any leading override blocks.
@@ -326,18 +330,27 @@ impl SubDoc {
             return None;
         }
         let text = decode_raw_subtitle_bytes(raw);
-        let mut is_ass = text.contains("[Events]") || text.contains("Dialogue:");
-        let mut is_vtt = !is_ass && text.starts_with("WEBVTT");
-        if !is_ass && !is_vtt {
-            if let Some(name) = filename_hint {
-                let low = name.to_ascii_lowercase();
-                if low.ends_with(".ass") || low.ends_with(".ssa") {
-                    is_ass = true;
-                } else if low.ends_with(".vtt") {
-                    is_vtt = true;
-                }
-            }
-        }
+        let hint_low = filename_hint.map(|s| s.to_ascii_lowercase());
+        let hint_ass = hint_low
+            .as_deref()
+            .is_some_and(|n| n.ends_with(".ass") || n.ends_with(".ssa"));
+        let hint_vtt = hint_low.as_deref().is_some_and(|n| n.ends_with(".vtt"));
+        let hint_srt = hint_low.as_deref().is_some_and(|n| n.ends_with(".srt"));
+
+        let has_ass_header = text.contains("[Events]") || text.contains("[Script Info]");
+        let is_ass = if hint_ass {
+            true
+        } else if hint_srt || hint_vtt {
+            has_ass_header
+        } else {
+            has_ass_header
+                || (!text.contains("-->")
+                    && text
+                        .lines()
+                        .any(|l| l.trim_start().starts_with("Dialogue:")))
+        };
+        let is_vtt = !is_ass && (hint_vtt || text.starts_with("WEBVTT"));
+
         if is_ass {
             parse_ass(&text)
         } else {
@@ -351,7 +364,7 @@ impl SubDoc {
         bilingual: bool,
         preserve_ass_styles: bool,
     ) -> io::Result<()> {
-        if let Some(parent) = out_path.parent() {
+        if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent)?;
         }
         let file = File::create(out_path)?;
@@ -461,11 +474,15 @@ impl SubDoc {
 }
 
 fn write_ass_newlines<W: Write>(w: &mut W, s: &str) -> io::Result<()> {
-    for part in s.split('\n').enumerate() {
-        if part.0 > 0 {
+    for (idx, part) in s.split('\n').enumerate() {
+        if idx > 0 {
             w.write_all(b"\\N")?;
         }
-        w.write_all(part.1.trim_end_matches('\r').as_bytes())?;
+        for seg in part.split('\r') {
+            if !seg.is_empty() {
+                w.write_all(seg.as_bytes())?;
+            }
+        }
     }
     Ok(())
 }
@@ -494,6 +511,25 @@ mod tests {
         assert!(written.starts_with('\u{feff}'));
         assert!(written.contains("你好\n世界\nHello\nWorld"));
         let _ = fs::remove_file(&out);
+    }
+
+    #[test]
+    fn test_srt_containing_dialogue_literal_not_misclassified_as_ass() {
+        let srt = "1\n00:00:01,000 --> 00:00:03,000\nDialogue: this is a movie quote!\n";
+        let doc = SubDoc::parse_bytes(srt.as_bytes(), Some("quote.srt")).unwrap();
+        assert_eq!(doc.fmt, SubFormat::Srt);
+        assert_eq!(doc.entries.len(), 1);
+        assert_eq!(doc.entries[0].orig_text, "Dialogue: this is a movie quote!");
+
+        // Even without filename hint, presence of `-->` without `[Events]` stays SRT
+        let doc2 = SubDoc::parse_bytes(srt.as_bytes(), None).unwrap();
+        assert_eq!(doc2.fmt, SubFormat::Srt);
+    }
+
+    #[test]
+    fn test_parse_timecode_ms_overflow_safe() {
+        let huge = parse_timecode_ms("99999999999999999999:00:00,000");
+        assert_eq!(huge, i64::MAX);
     }
 
     #[test]

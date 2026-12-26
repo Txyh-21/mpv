@@ -6,6 +6,7 @@ use std::io;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 fn default_target_lang() -> String {
     "简体中文".into()
@@ -67,13 +68,75 @@ impl Default for AiSubConfig {
     }
 }
 
+fn json_str(obj: &serde_json::Map<String, Value>, key: &str) -> Option<String> {
+    obj.get(key).and_then(|v| v.as_str()).map(|s| s.to_string())
+}
+
+fn json_bool(obj: &serde_json::Map<String, Value>, key: &str) -> Option<bool> {
+    match obj.get(key)? {
+        Value::Bool(b) => Some(*b),
+        Value::String(s) => {
+            let t = s.trim();
+            if t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("yes") || t == "1" {
+                Some(true)
+            } else if t.eq_ignore_ascii_case("false") || t.eq_ignore_ascii_case("no") || t == "0" {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        Value::Number(n) => n.as_i64().map(|x| x != 0),
+        _ => None,
+    }
+}
+
 impl AiSubConfig {
+    /// Loads config per-field from JSON so a single `null` or mistyped field never wipes other
+    /// valid fields such as `api_key`.
     pub fn load(path: &Path) -> Self {
+        let mut cfg = Self::default();
         let Ok(raw) = fs::read_to_string(path) else {
-            return Self::default();
+            return cfg;
         };
         let text = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
-        let mut cfg: Self = serde_json::from_str(text).unwrap_or_default();
+        let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(text) else {
+            return cfg;
+        };
+
+        if let Some(v) = json_str(&obj, "target_lang") {
+            cfg.target_lang = v;
+        }
+        if let Some(v) = json_str(&obj, "custom_lang") {
+            cfg.custom_lang = v;
+        }
+        if let Some(v) = json_str(&obj, "output_mode") {
+            cfg.output_mode = v;
+        }
+        if let Some(v) = json_str(&obj, "api_base_url") {
+            cfg.api_base_url = v;
+        }
+        if let Some(v) = json_str(&obj, "api_key") {
+            cfg.api_key = v;
+        }
+        if let Some(v) = json_str(&obj, "model") {
+            cfg.model = v;
+        }
+        if let Some(v) = json_str(&obj, "reasoning_effort") {
+            cfg.reasoning_effort = v;
+        }
+        if let Some(v) = json_bool(&obj, "use_proxy") {
+            cfg.use_proxy = v;
+        }
+        if let Some(v) = json_bool(&obj, "save_next_to_video") {
+            cfg.save_next_to_video = v;
+        }
+        if let Some(v) = json_bool(&obj, "preserve_ass_styles") {
+            cfg.preserve_ass_styles = v;
+        }
+
+        if cfg.target_lang.trim().is_empty() {
+            cfg.target_lang = default_target_lang();
+        }
         if cfg.api_base_url.trim().is_empty() {
             cfg.api_base_url = default_api_base_url();
         }
@@ -90,7 +153,7 @@ impl AiSubConfig {
     }
 
     pub fn save(&self, path: &Path) -> io::Result<()> {
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent)?;
         }
         let json = serde_json::to_string_pretty(self)
@@ -120,10 +183,11 @@ pub fn build_endpoint_url(base_url: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+    let low = trimmed.to_ascii_lowercase();
+    if !(low.starts_with("http://") || low.starts_with("https://")) {
         return None;
     }
-    if trimmed.ends_with("/chat/completions") {
+    if low.ends_with("/chat/completions") {
         Some(trimmed.to_string())
     } else {
         Some(format!("{trimmed}/chat/completions"))
@@ -131,7 +195,8 @@ pub fn build_endpoint_url(base_url: &str) -> Option<String> {
 }
 
 pub fn is_local_endpoint(url: &str) -> bool {
-    url.contains("://localhost") || url.contains("://127.0.0.1") || url.contains("://[::1]")
+    let low = url.to_ascii_lowercase();
+    low.contains("://localhost") || low.contains("://127.0.0.1") || low.contains("://[::1]")
 }
 
 #[cfg(test)]
@@ -162,8 +227,37 @@ mod tests {
             build_endpoint_url(&loaded.api_base_url),
             Some("https://example.com/v1/chat/completions".into())
         );
+        assert_eq!(
+            build_endpoint_url("HTTPS://API.EXAMPLE.COM/v1/"),
+            Some("HTTPS://API.EXAMPLE.COM/v1/chat/completions".into())
+        );
+        assert!(is_local_endpoint("HTTP://LOCALHOST:11434/v1/chat/completions"));
         assert!(is_local_endpoint("http://127.0.0.1:11434/v1/chat/completions"));
         assert!(!is_local_endpoint("https://api.openai.com/v1/chat/completions"));
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_config_load_resilient_to_null_and_bad_types() {
+        let path = std::env::temp_dir().join("mpv_helper_test_ai_sub_nulls.json");
+        let _ = fs::remove_file(&path);
+        fs::write(
+            &path,
+            r#"{
+                "target_lang": "",
+                "model": null,
+                "api_key": "sk-keep-me",
+                "use_proxy": "yes",
+                "preserve_ass_styles": 0
+            }"#,
+        )
+        .unwrap();
+        let loaded = AiSubConfig::load(&path);
+        assert_eq!(loaded.api_key, "sk-keep-me");
+        assert_eq!(loaded.target_lang, "简体中文");
+        assert_eq!(loaded.model, "gpt-4o-mini");
+        assert!(loaded.use_proxy);
+        assert!(!loaded.preserve_ass_styles);
         let _ = fs::remove_file(&path);
     }
 }

@@ -260,21 +260,70 @@ pub fn resolve_release_assets(
     })
 }
 
+fn percent_encode_path_segment(seg: &str) -> String {
+    let mut out = String::with_capacity(seg.len());
+    for b in seg.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+#[derive(Deserialize)]
+struct GhReleaseNotes {
+    #[serde(default)]
+    body: String,
+}
+
+/// Best-effort fetch of formatted Release Notes for `tag` (only called when an update is found).
+pub fn fetch_release_notes(
+    repo: &str,
+    tag: &str,
+    use_proxy: bool,
+    custom_proxy: &str,
+) -> Option<String> {
+    let encoded_tag = percent_encode_path_segment(tag);
+    let url = format!("https://api.github.com/repos/{repo}/releases/tags/{encoded_tag}");
+    let body = fetch_text_timeout(&url, use_proxy, custom_proxy, true, 6000).ok()?;
+    let parsed: GhReleaseNotes = serde_json::from_str(&body).ok()?;
+    let summary = super::core::format_release_notes_summary(&parsed.body, 12, 750);
+    if summary.is_empty() {
+        None
+    } else {
+        Some(summary)
+    }
+}
+
 fn fetch_text(
     url: &str,
     use_proxy: bool,
     custom_proxy: &str,
     github_api: bool,
 ) -> Result<String, String> {
+    fetch_text_timeout(url, use_proxy, custom_proxy, github_api, 20000)
+}
+
+fn fetch_text_timeout(
+    url: &str,
+    use_proxy: bool,
+    custom_proxy: &str,
+    github_api: bool,
+    timeout_ms: u32,
+) -> Result<String, String> {
+    let timeout_sec = ((timeout_ms / 1000).max(4)).to_string();
     match resolve_proxy(use_proxy, custom_proxy) {
         ResolvedProxy::Socks(socks) => {
             let ua_hdr = format!("User-Agent: {USER_AGENT}");
             let mut args = vec![
                 "-sSL",
                 "--connect-timeout",
-                "12",
+                "6",
                 "--max-time",
-                "20",
+                &timeout_sec,
                 "-w",
                 "\n%{http_code}",
                 "-H",
@@ -288,7 +337,7 @@ fn fetch_text(
             args.push(&socks);
             args.push(url);
 
-            let Some((out, code)) = run_curl_capture(&args, 25000, false) else {
+            let Some((out, code)) = run_curl_capture(&args, timeout_ms + 3000, false) else {
                 return Err("启动 curl.exe 失败。".into());
             };
             if code != 0 {
@@ -310,15 +359,16 @@ fn fetch_text(
                 ResolvedProxy::Http(p) => Some(p),
                 _ => None,
             };
+            let t = timeout_ms as i32;
             let req = WinHttpRequest::open(
                 USER_AGENT,
                 proxy.as_deref(),
                 "GET",
                 url,
                 false,
-                10000,
-                10000,
-                20000,
+                t.min(10000),
+                t.min(10000),
+                t,
             )
             .map_err(|_| "初始化网络请求失败。".to_string())?;
             let hdrs = if github_api {

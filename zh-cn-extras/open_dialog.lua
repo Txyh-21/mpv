@@ -1,6 +1,6 @@
 --[[
 Windows 原生高清「打开文件 / 打开文件夹」对话框脚本 (open_dialog.lua)
-- 调用同目录下的原生轻量 Win32 助手 mpv-open-dialog.exe（毫秒级弹出、Per-Monitor V2 高 DPI、无任务栏多余图标）
+- 调用同目录下的原生轻量 Win32 助手 mpv-helper.exe dialog（毫秒级弹出、Per-Monitor V2 高 DPI、无任务栏多余图标）
 - 打开文件支持多选，自动加入播放列表并播放；打开文件夹直接将该文件夹载入播放列表
 ]]
 
@@ -11,7 +11,7 @@ local utils = require "mp.utils"
 package.path = mp.command_native({"expand-path", "~~/script-modules/?.lua"}) .. ";" .. package.path
 local common = require "zh_common"
 
-local HELPER_EXE = utils.join_path(common.get_exe_dir(), "mpv-open-dialog.exe")
+local HELPER_EXE = utils.join_path(common.get_exe_dir(), "mpv-helper.exe")
 
 local function get_initial_dir()
     local path = mp.get_property("path")
@@ -33,11 +33,11 @@ end
 local function open_dialog(mode, on_lines)
     if not common.file_exists(HELPER_EXE) then
         msg.error("未找到原生文件对话框助手: " .. tostring(HELPER_EXE))
-        mp.osd_message("未找到 mpv-open-dialog.exe，请重新下载完整安装包", 4)
+        mp.osd_message("未找到 mpv-helper.exe，请重新下载完整安装包", 4)
         return
     end
 
-    local args = { HELPER_EXE, mode }
+    local args = { HELPER_EXE, "dialog", mode }
     local init_dir = get_initial_dir()
     if init_dir ~= "" then
         args[#args + 1] = init_dir

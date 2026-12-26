@@ -158,3 +158,70 @@ mp.register_script_message("open-dialog/open-config-dir", function()
         args = { "explorer.exe", cfg_dir },
     }, function() end)
 end)
+
+local function run_assoc(action)
+    if not common.file_exists(HELPER_EXE) then
+        mp.osd_message("未找到 mpv-helper.exe，无法操作文件关联", 4)
+        return
+    end
+    local args = { HELPER_EXE, "assoc", action }
+    if action == "register" then
+        args[#args + 1] = "--exe"
+        args[#args + 1] = to_win_path(utils.join_path(common.get_exe_dir(), "mpv.exe"))
+    end
+    common.append_owner_hwnd(args)
+    mp.command_native_async({
+        name = "subprocess",
+        playback_only = false,
+        args = args,
+    }, function() end)
+end
+
+mp.register_script_message("open-dialog/assoc-register", function()
+    run_assoc("register")
+end)
+
+mp.register_script_message("open-dialog/assoc-unregister", function()
+    run_assoc("unregister")
+end)
+
+local clip_seq = 0
+mp.register_script_message("open-dialog/screenshot-clipboard", function(mode)
+    if not mp.get_property_native("current-tracks/video") then
+        mp.osd_message("当前没有可截图的视频画面", 3)
+        return
+    end
+    if not common.file_exists(HELPER_EXE) then
+        mp.osd_message("未找到 mpv-helper.exe，无法复制到剪贴板", 4)
+        return
+    end
+    local flags = (mode == "video") and "video" or "subtitles"
+    clip_seq = clip_seq + 1
+    local temp_root = ((os.getenv("TEMP") or os.getenv("TMP") or "."):gsub("[/\\]+$", ""))
+    local tmp_png = utils.join_path(
+        temp_root,
+        string.format("mpv-clip-%d-%d-%d.png", mp.get_property_number("pid", 0), os.time(), clip_seq)
+    )
+
+    local ok = pcall(mp.command_native, { "screenshot-to-file", tmp_png, flags })
+    if not ok or not common.file_exists(tmp_png) then
+        os.remove(tmp_png)
+        mp.osd_message("截图失败", 3)
+        return
+    end
+
+    mp.command_native_async({
+        name = "subprocess",
+        playback_only = false,
+        args = { HELPER_EXE, "clipboard-image", to_win_path(tmp_png), "--delete" },
+    }, function(success, res)
+        if success and res and res.status == 0 then
+            mp.osd_message(flags == "video"
+                and "已无字幕截图并复制到剪贴板"
+                or "已截图并复制到剪贴板", 2.5)
+        else
+            os.remove(tmp_png)
+            mp.osd_message("复制截图到剪贴板失败", 3)
+        end
+    end)
+end)

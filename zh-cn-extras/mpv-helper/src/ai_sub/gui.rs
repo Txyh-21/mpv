@@ -25,16 +25,17 @@ use windows_sys::Win32::UI::Controls::{
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    GetMessageW, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, IsDialogMessageW,
-    IsWindow, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW,
-    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
-    TranslateMessage, UnregisterClassW, BM_GETCHECK, BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX,
-    BS_OWNERDRAW, CBN_SELCHANGE, CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL,
-    ES_AUTOHSCROLL, ES_PASSWORD, GWLP_USERDATA, IDCANCEL, IDC_ARROW, MSG, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOZORDER, SW_HIDE, SW_SHOW, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE,
-    WM_CTLCOLORBTN, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_NCDESTROY, WM_SETFONT,
-    WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
-    WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    FindWindowExW, GetMessageW, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW,
+    IsDialogMessageW, IsWindow, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW,
+    SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
+    ShowWindow, TranslateMessage, UnregisterClassW, BM_GETCHECK, BM_SETCHECK, BN_CLICKED,
+    BS_AUTOCHECKBOX, BS_OWNERDRAW, CBN_SELCHANGE, CBS_AUTOHSCROLL, CBS_DROPDOWN, CBS_DROPDOWNLIST,
+    CB_ADDSTRING, CB_GETCURSEL, CB_RESETCONTENT, CB_SETCURSEL, ES_AUTOHSCROLL, ES_AUTOVSCROLL,
+    ES_MULTILINE, ES_PASSWORD, ES_WANTRETURN, GWLP_USERDATA, IDCANCEL, IDC_ARROW, MSG,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SW_HIDE, SW_SHOW, WM_APP, WM_CLOSE, WM_COMMAND,
+    WM_CREATE, WM_CTLCOLORBTN, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_NCDESTROY,
+    WM_SETFONT, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_EX_TOOLWINDOW,
+    WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 use crate::win32::ui::{
@@ -46,7 +47,7 @@ use crate::win32::{
     query_window_dpi, to_wide, write_stdout_utf8,
 };
 
-use super::config::{build_endpoint_url, is_local_endpoint, AiSubConfig};
+use super::config::{build_endpoint_url, is_local_endpoint, AiSubConfig, ApiProfile};
 use super::http::chat_request;
 use super::openai::{build_test_request_json, check_test_reply, clean_test_reply};
 
@@ -67,6 +68,11 @@ const IDC_BTN_CLOSE: i32 = 2014;
 const IDC_BTN_TEST: i32 = 2015;
 const IDC_LBL_TEST_STATUS: i32 = 2016;
 const IDC_CMB_THINKING: i32 = 2017;
+const IDC_CMB_PROFILE: i32 = 2018;
+const IDC_BTN_SAVE_PROFILE: i32 = 2019;
+const IDC_BTN_DEL_PROFILE: i32 = 2020;
+const IDC_EDT_GLOSSARY: i32 = 2021;
+const IDC_BTN_CLEAR_CACHE: i32 = 2022;
 
 const WM_APP_TEST_DONE: u32 = WM_APP + 10;
 
@@ -123,11 +129,15 @@ struct SettingsApp {
     cmb_lang: Cell<HWND>,
     edt_custom_lang: Cell<HWND>,
     cmb_style: Cell<HWND>,
+    cmb_profile: Cell<HWND>,
+    btn_save_profile: Cell<HWND>,
+    btn_del_profile: Cell<HWND>,
     edt_base_url: Cell<HWND>,
     edt_api_key: Cell<HWND>,
     btn_toggle_key: Cell<HWND>,
     edt_model: Cell<HWND>,
     cmb_thinking: Cell<HWND>,
+    edt_glossary: Cell<HWND>,
     chk_proxy: Cell<HWND>,
     chk_save_next: Cell<HWND>,
     chk_keep_ass: Cell<HWND>,
@@ -135,6 +145,7 @@ struct SettingsApp {
     btn_save: Cell<HWND>,
     btn_close: Cell<HWND>,
     btn_test: Cell<HWND>,
+    btn_clear_cache: Cell<HWND>,
     lbl_test_status: Cell<HWND>,
 
     st_translate: CtrlState,
@@ -142,6 +153,9 @@ struct SettingsApp {
     st_close: CtrlState,
     st_toggle: CtrlState,
     st_test: CtrlState,
+    st_save_profile: CtrlState,
+    st_del_profile: CtrlState,
+    st_clear_cache: CtrlState,
 
     key_visible: Cell<bool>,
     testing: Cell<bool>,
@@ -271,6 +285,55 @@ impl SettingsApp {
         ShowWindow(edt_custom_lang, if is_custom { SW_SHOW } else { SW_HIDE });
     }
 
+    unsafe fn set_status(&self, text: &str, color: COLORREF) {
+        self.test_color.set(color);
+        let lbl = self.lbl_test_status.get();
+        if !lbl.is_null() {
+            SetWindowTextW(lbl, to_wide(text).as_ptr());
+            InvalidateRect(lbl, null(), 1);
+        }
+    }
+
+    unsafe fn populate_profiles(&self, select_name: &str) {
+        let cmb = self.cmb_profile.get();
+        if cmb.is_null() {
+            return;
+        }
+        SendMessageW(cmb, CB_RESETCONTENT, 0, 0);
+        let profiles = self.cfg.borrow().profiles.clone();
+        let mut sel_idx: Option<usize> = None;
+        for (idx, prof) in profiles.iter().enumerate() {
+            SendMessageW(cmb, CB_ADDSTRING, 0, to_wide(&prof.name).as_ptr() as LPARAM);
+            if !select_name.is_empty() && prof.name == select_name {
+                sel_idx = Some(idx);
+            }
+        }
+        if let Some(i) = sel_idx {
+            SendMessageW(cmb, CB_SETCURSEL, i, 0);
+        } else {
+            SetWindowTextW(cmb, to_wide("").as_ptr());
+        }
+    }
+
+    unsafe fn apply_profile_to_ui(&self, prof: &ApiProfile) {
+        SetWindowTextW(self.edt_base_url.get(), to_wide(&prof.api_base_url).as_ptr());
+        SetWindowTextW(self.edt_api_key.get(), to_wide(&prof.api_key).as_ptr());
+        SetWindowTextW(self.edt_model.get(), to_wide(&prof.model).as_ptr());
+        let mut sel_think = 0usize;
+        for (idx, &(_, val)) in THINKING_OPTIONS.iter().enumerate() {
+            if prof.reasoning_effort == val || (idx == 1 && prof.reasoning_effort == "off") {
+                sel_think = idx;
+            }
+        }
+        SendMessageW(self.cmb_thinking.get(), CB_SETCURSEL, sel_think, 0);
+        SendMessageW(
+            self.chk_proxy.get(),
+            BM_SETCHECK,
+            if prof.use_proxy { 1 } else { 0 },
+            0,
+        );
+    }
+
     unsafe fn read_api_fields(&self) -> (String, String, String, String, bool) {
         let mut base_url = get_edit_string(self.edt_base_url.get());
         if base_url.is_empty() {
@@ -295,7 +358,9 @@ impl SettingsApp {
         let lang_idx = SendMessageW(self.cmb_lang.get(), CB_GETCURSEL, 0, 0) as usize;
         let custom_lang = get_edit_string(self.edt_custom_lang.get());
         let style_idx = SendMessageW(self.cmb_style.get(), CB_GETCURSEL, 0, 0);
+        let profile_text = get_edit_string(self.cmb_profile.get());
         let (base_url, api_key, model, reasoning, use_proxy) = self.read_api_fields();
+        let glossary = get_edit_string_multiline(self.edt_glossary.get());
         let save_next = SendMessageW(self.chk_save_next.get(), BM_GETCHECK, 0, 0) == 1;
         let keep_ass = SendMessageW(self.chk_keep_ass.get(), BM_GETCHECK, 0, 0) == 1;
         let trk_idx = SendMessageW(self.cmb_track.get(), CB_GETCURSEL, 0, 0) as isize;
@@ -318,11 +383,17 @@ impl SettingsApp {
         } else {
             "pure".into()
         };
+        if profile_text.is_empty() {
+            cfg.active_profile.clear();
+        } else if cfg.profiles.iter().any(|p| p.name == profile_text) {
+            cfg.active_profile = profile_text;
+        }
         cfg.api_base_url = base_url;
         cfg.api_key = api_key;
         cfg.model = model;
         cfg.reasoning_effort = reasoning;
         cfg.use_proxy = use_proxy;
+        cfg.glossary = glossary;
         cfg.save_next_to_video = save_next;
         cfg.preserve_ass_styles = keep_ass;
 
@@ -336,6 +407,9 @@ impl SettingsApp {
             IDC_BTN_CLOSE => Some(&self.st_close),
             IDC_BTN_TOGGLE_KEY => Some(&self.st_toggle),
             IDC_BTN_TEST => Some(&self.st_test),
+            IDC_BTN_SAVE_PROFILE => Some(&self.st_save_profile),
+            IDC_BTN_DEL_PROFILE => Some(&self.st_del_profile),
+            IDC_BTN_CLEAR_CACHE => Some(&self.st_clear_cache),
             _ => None,
         }
     }
@@ -349,6 +423,41 @@ unsafe fn get_edit_string(hwnd: HWND) -> String {
     let mut buf = vec![0u16; (len + 1) as usize];
     GetWindowTextW(hwnd, buf.as_mut_ptr(), len + 1);
     from_wide_slice(&buf).trim().to_string()
+}
+
+unsafe fn get_edit_string_multiline(hwnd: HWND) -> String {
+    let len = GetWindowTextLengthW(hwnd);
+    if len <= 0 {
+        return String::new();
+    }
+    let mut buf = vec![0u16; (len + 1) as usize];
+    GetWindowTextW(hwnd, buf.as_mut_ptr(), len + 1);
+    from_wide_slice(&buf)
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .trim()
+        .to_string()
+}
+
+fn to_crlf(text: &str) -> String {
+    text.replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace('\n', "\r\n")
+}
+
+fn clear_ai_sub_cache() -> usize {
+    let cache_dir = std::env::temp_dir().join("mpv-ai-sub-cache");
+    let Ok(entries) = fs::read_dir(&cache_dir) else {
+        return 0;
+    };
+    let mut count = 0usize;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_file() && fs::remove_file(&p).is_ok() {
+            count += 1;
+        }
+    }
+    count
 }
 
 fn load_tracks(path: &str) -> Vec<TrackItem> {
@@ -506,7 +615,63 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         );
         y += row + 6;
 
-        // Row 4: API Base URL
+        // Row 4: User-defined custom API profiles (strictly empty by default; zero built-in presets)
+        app.add_label(hwnd, "配置方案", lx, y + 4, lw, 22, false);
+        let cmb_profile = CreateWindowExW(
+            0,
+            cmb_cls.as_ptr(),
+            null(),
+            WS_CHILD
+                | WS_VISIBLE
+                | WS_TABSTOP
+                | CBS_DROPDOWN as u32
+                | CBS_AUTOHSCROLL as u32
+                | WS_VSCROLL,
+            app.scale(rx),
+            app.scale(y),
+            app.scale(220),
+            app.scale(220),
+            hwnd,
+            IDC_CMB_PROFILE as isize as _,
+            hinst,
+            null(),
+        );
+        app.cmb_profile.set(cmb_profile);
+        SendMessageW(cmb_profile, WM_SETFONT, f_ui as WPARAM, 1);
+        let cmb_edit = FindWindowExW(cmb_profile, null_mut(), edt_cls.as_ptr(), null());
+        if !cmb_edit.is_null() {
+            SendMessageW(
+                cmb_edit,
+                EM_SETCUEBANNER,
+                1,
+                to_wide("输入自定义方案名（可选）").as_ptr() as LPARAM,
+            );
+        }
+        app.populate_profiles(&cfg_snapshot.active_profile);
+
+        app.btn_save_profile.set(app.add_button(
+            hwnd,
+            "保存方案",
+            rx + 228,
+            y,
+            72,
+            28,
+            IDC_BTN_SAVE_PROFILE,
+            &app.st_save_profile as *const CtrlState,
+        ));
+        app.btn_del_profile.set(app.add_button(
+            hwnd,
+            "删除",
+            rx + 308,
+            y,
+            64,
+            28,
+            IDC_BTN_DEL_PROFILE,
+            &app.st_del_profile as *const CtrlState,
+        ));
+        y += row;
+
+        // Row 5: API Base URL
         app.add_label(hwnd, "API Base URL", lx, y + 4, lw, 22, false);
         let edt_base_url = CreateWindowExW(
             WS_EX_CLIENTEDGE,
@@ -527,7 +692,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         SetWindowTextW(edt_base_url, to_wide(&cfg_snapshot.api_base_url).as_ptr());
         y += row;
 
-        // Row 5: API Key + Show/Hide
+        // Row 6: API Key + Show/Hide
         app.add_label(hwnd, "API Key", lx, y + 4, lw, 22, false);
         let edt_api_key = CreateWindowExW(
             WS_EX_CLIENTEDGE,
@@ -561,7 +726,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         app.btn_toggle_key.set(btn_toggle_key);
         y += row;
 
-        // Row 6: Model
+        // Row 7: Model
         app.add_label(hwnd, "模型 (Model)", lx, y + 4, lw, 22, false);
         let edt_model = CreateWindowExW(
             WS_EX_CLIENTEDGE,
@@ -582,7 +747,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         SetWindowTextW(edt_model, to_wide(&cfg_snapshot.model).as_ptr());
         y += row;
 
-        // Row 7: Thinking Effort
+        // Row 8: Thinking Effort
         app.add_label(hwnd, "思考强度", lx, y + 4, lw, 22, false);
         let cmb_thinking = CreateWindowExW(
             0,
@@ -610,7 +775,35 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             }
         }
         SendMessageW(cmb_thinking, CB_SETCURSEL, sel_think, 0);
-        y += row + 6;
+        y += row;
+
+        // Row 9: Custom Glossary / Extra Instructions
+        app.add_label(hwnd, "自定义术语", lx, y + 4, lw, 20, false);
+        app.add_label(hwnd, "每行一条（可选）", lx, y + 26, lw, 18, true);
+        let edt_glossary = CreateWindowExW(
+            WS_EX_CLIENTEDGE,
+            edt_cls.as_ptr(),
+            empty.as_ptr(),
+            WS_CHILD
+                | WS_VISIBLE
+                | WS_TABSTOP
+                | WS_VSCROLL
+                | ES_MULTILINE as u32
+                | ES_AUTOVSCROLL as u32
+                | ES_WANTRETURN as u32,
+            app.scale(rx),
+            app.scale(y),
+            app.scale(rw),
+            app.scale(54),
+            hwnd,
+            IDC_EDT_GLOSSARY as isize as _,
+            hinst,
+            null(),
+        );
+        app.edt_glossary.set(edt_glossary);
+        SendMessageW(edt_glossary, WM_SETFONT, f_small as WPARAM, 1);
+        SetWindowTextW(edt_glossary, to_wide(&to_crlf(&cfg_snapshot.glossary)).as_ptr());
+        y += 62;
 
         // Checkboxes
         app.chk_proxy.set(app.add_checkbox(
@@ -642,12 +835,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             IDC_CHK_KEEP_ASS,
             cfg_snapshot.preserve_ass_styles,
         ));
-        y += 36;
+        y += 34;
 
         // Hint
         app.add_label(
             hwnd,
-            "说明：简繁中文互转自动使用本地 OpenCC 词库，不消耗 API；所有选项自动全局记住。",
+            "说明：简繁中文互转使用本地 OpenCC 词库，不消耗 API；自定义方案与选项全局记忆。",
             lx,
             y,
             492,
@@ -656,7 +849,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         );
         y += 24;
 
-        // API Test status label
+        // API Test / Action status label
         let lbl_test_status = CreateWindowExW(
             0,
             to_wide("STATIC").as_ptr(),
@@ -681,17 +874,27 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             "测试连接",
             lx,
             y,
-            96,
+            82,
             34,
             IDC_BTN_TEST,
             &app.st_test as *const CtrlState,
         ));
+        app.btn_clear_cache.set(app.add_button(
+            hwnd,
+            "清理缓存",
+            lx + 90,
+            y,
+            82,
+            34,
+            IDC_BTN_CLEAR_CACHE,
+            &app.st_clear_cache as *const CtrlState,
+        ));
         app.btn_translate.set(app.add_button(
             hwnd,
             "保存并翻译",
-            224,
+            236,
             y,
-            116,
+            110,
             34,
             IDC_BTN_TRANSLATE,
             &app.st_translate as *const CtrlState,
@@ -699,9 +902,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         app.btn_save.set(app.add_button(
             hwnd,
             "保存",
-            350,
+            354,
             y,
-            78,
+            76,
             34,
             IDC_BTN_SAVE,
             &app.st_save as *const CtrlState,
@@ -763,13 +966,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             let res = *Box::from_raw(lp as *mut TestApiResult);
             app.testing.set(false);
             let btn_test = app.btn_test.get();
-            let lbl_status = app.lbl_test_status.get();
             EnableWindow(btn_test, 1);
             SetWindowTextW(btn_test, to_wide("测试连接").as_ptr());
             InvalidateRect(btn_test, null(), 0);
-            app.test_color.set(if res.ok { CLR_OK } else { CLR_ERR });
-            SetWindowTextW(lbl_status, to_wide(&res.message).as_ptr());
-            InvalidateRect(lbl_status, null(), 1);
+            app.set_status(&res.message, if res.ok { CLR_OK } else { CLR_ERR });
             return 0;
         }
         WM_COMMAND => {
@@ -777,6 +977,84 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             let code = ((wp >> 16) & 0xFFFF) as u32;
             if id == IDC_CMB_LANG && code == CBN_SELCHANGE {
                 app.update_custom_lang_enabled();
+                return 0;
+            }
+            if id == IDC_CMB_PROFILE && code == CBN_SELCHANGE {
+                let idx = SendMessageW(app.cmb_profile.get(), CB_GETCURSEL, 0, 0) as isize;
+                let selected = if idx >= 0 {
+                    app.cfg.borrow().profiles.get(idx as usize).cloned()
+                } else {
+                    None
+                };
+                if let Some(prof) = selected {
+                    app.apply_profile_to_ui(&prof);
+                    app.cfg.borrow_mut().active_profile = prof.name.clone();
+                    app.set_status(&format!("已加载方案：{}", prof.name), CLR_OK);
+                }
+                return 0;
+            }
+            if id == IDC_BTN_SAVE_PROFILE && code == BN_CLICKED {
+                let name = get_edit_string(app.cmb_profile.get());
+                if name.is_empty() {
+                    app.set_status("请先在「配置方案」框中输入自定义方案名称", CLR_ERR);
+                    return 0;
+                }
+                let (base_url, api_key, model, reasoning, use_proxy) = app.read_api_fields();
+                let saved = {
+                    let mut cfg = app.cfg.borrow_mut();
+                    let ok = cfg.upsert_profile(ApiProfile {
+                        name: name.clone(),
+                        api_base_url: base_url.clone(),
+                        api_key: api_key.clone(),
+                        model: model.clone(),
+                        reasoning_effort: reasoning.clone(),
+                        use_proxy,
+                    });
+                    if ok {
+                        cfg.api_base_url = base_url;
+                        cfg.api_key = api_key;
+                        cfg.model = model;
+                        cfg.reasoning_effort = reasoning;
+                        cfg.use_proxy = use_proxy;
+                        let _ = cfg.save(&app.config_path);
+                    }
+                    ok
+                };
+                if saved {
+                    app.populate_profiles(&name);
+                    app.set_status(&format!("已保存自定义方案：{name}"), CLR_OK);
+                }
+                return 0;
+            }
+            if id == IDC_BTN_DEL_PROFILE && code == BN_CLICKED {
+                let name = get_edit_string(app.cmb_profile.get());
+                if name.is_empty() {
+                    app.set_status("请先选择或输入要删除的方案名称", CLR_ERR);
+                    return 0;
+                }
+                let deleted = {
+                    let mut cfg = app.cfg.borrow_mut();
+                    let ok = cfg.delete_profile(&name);
+                    if ok {
+                        let _ = cfg.save(&app.config_path);
+                    }
+                    ok
+                };
+                if deleted {
+                    app.populate_profiles("");
+                    app.set_status(&format!("已删除方案：{name}"), CLR_OK);
+                } else {
+                    app.set_status(&format!("未找到方案：{name}"), CLR_ERR);
+                }
+                return 0;
+            }
+            if id == IDC_BTN_CLEAR_CACHE && code == BN_CLICKED {
+                let removed = clear_ai_sub_cache();
+                if removed > 0 {
+                    app.set_status(&format!("已清理 {removed} 个 AI 字幕缓存文件"), CLR_OK);
+                } else {
+                    app.set_status("当前没有可清理的 AI 字幕缓存", CLR_TEXT_MUTED);
+                }
                 return 0;
             }
             if id == IDC_BTN_TOGGLE_KEY && code == BN_CLICKED {
@@ -802,17 +1080,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 }
                 let (base_url, api_key, model, reasoning, use_proxy) = app.read_api_fields();
                 app.testing.set(true);
-                app.test_color.set(CLR_TEXT_MUTED);
                 let btn_test = app.btn_test.get();
-                let lbl_status = app.lbl_test_status.get();
                 EnableWindow(btn_test, 0);
                 SetWindowTextW(btn_test, to_wide("测试中...").as_ptr());
-                SetWindowTextW(
-                    lbl_status,
-                    to_wide("正在发送测试请求 (please answer success)...").as_ptr(),
-                );
                 InvalidateRect(btn_test, null(), 0);
-                InvalidateRect(lbl_status, null(), 1);
+                app.set_status("正在发送测试请求 (please answer success)...", CLR_TEXT_MUTED);
 
                 let hwnd_raw = hwnd as usize;
                 let closing = app.closing.clone();
@@ -937,11 +1209,15 @@ pub fn run_gui(config_path: PathBuf, tracks_path: Option<&str>, owner_hwnd: HWND
         cmb_lang: Cell::new(null_mut()),
         edt_custom_lang: Cell::new(null_mut()),
         cmb_style: Cell::new(null_mut()),
+        cmb_profile: Cell::new(null_mut()),
+        btn_save_profile: Cell::new(null_mut()),
+        btn_del_profile: Cell::new(null_mut()),
         edt_base_url: Cell::new(null_mut()),
         edt_api_key: Cell::new(null_mut()),
         btn_toggle_key: Cell::new(null_mut()),
         edt_model: Cell::new(null_mut()),
         cmb_thinking: Cell::new(null_mut()),
+        edt_glossary: Cell::new(null_mut()),
         chk_proxy: Cell::new(null_mut()),
         chk_save_next: Cell::new(null_mut()),
         chk_keep_ass: Cell::new(null_mut()),
@@ -949,12 +1225,16 @@ pub fn run_gui(config_path: PathBuf, tracks_path: Option<&str>, owner_hwnd: HWND
         btn_save: Cell::new(null_mut()),
         btn_close: Cell::new(null_mut()),
         btn_test: Cell::new(null_mut()),
+        btn_clear_cache: Cell::new(null_mut()),
         lbl_test_status: Cell::new(null_mut()),
         st_translate: CtrlState::default(),
         st_save: CtrlState::default(),
         st_close: CtrlState::default(),
         st_toggle: CtrlState::default(),
         st_test: CtrlState::default(),
+        st_save_profile: CtrlState::default(),
+        st_del_profile: CtrlState::default(),
+        st_clear_cache: CtrlState::default(),
         key_visible: Cell::new(false),
         testing: Cell::new(false),
         test_color: Cell::new(CLR_TEXT_MUTED),
@@ -988,7 +1268,7 @@ pub fn run_gui(config_path: PathBuf, tracks_path: Option<&str>, owner_hwnd: HWND
             left: 0,
             top: 0,
             right: dpi_scale(544, init_dpi),
-            bottom: dpi_scale(544, init_dpi),
+            bottom: dpi_scale(600, init_dpi),
         };
         AdjustWindowRectEx(&mut rc, style, 0, ex_style);
         let win_w = rc.right - rc.left;

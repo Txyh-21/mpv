@@ -195,14 +195,47 @@ end
 local global_prefs = {
     hold_speed = 2.0,
     auto_skip_oped = true,
+    single_instance = true,
+    pause_on_minimize = true,
 }
 local global_applying = false
 local global_save_timer = nil
 local global_dirty = false
 
+-- 与 osdep/main-fn-win.c 完全一致的 32 位 FNV-1a 路径哈希（使用拆分乘法避免 IEEE-754 53 位尾数精度损失）
+local function fnv1a_32_norm_dir(dir)
+    local s = (dir or ""):gsub("[/\\]+$", "")
+    local hash = 2166136261
+    for i = 1, #s do
+        local b = s:byte(i)
+        if b == 47 then -- '/'
+            b = 92      -- '\'
+        elseif b >= 65 and b <= 90 then -- 'A'..'Z'
+            b = b + 32
+        end
+        local xor, bit_val = 0, 1
+        local a, c = hash, b
+        for _ = 1, 32 do
+            if (a % 2) ~= (c % 2) then
+                xor = xor + bit_val
+            end
+            a = math.floor(a / 2)
+            c = math.floor(c / 2)
+            bit_val = bit_val * 2
+        end
+        -- 16777619 = 2^24 + 403；按位拆分保证 mod 2^32 与 C uint32_t 逐位一致
+        hash = ((xor % 256) * 16777216 + xor * 403) % 4294967296
+    end
+    return string.format("%08x", hash)
+end
+
+local SINGLE_PIPE_NAME = "\\\\.\\pipe\\mpv-zh-single-" .. fnv1a_32_norm_dir(common.get_exe_dir())
+
 local function sync_pref_user_data()
     mp.set_property_number("user-data/zh-prefs/hold-speed", global_prefs.hold_speed)
     mp.set_property_bool("user-data/zh-prefs/auto-skip-oped", global_prefs.auto_skip_oped)
+    mp.set_property_bool("user-data/zh-prefs/single-instance", global_prefs.single_instance)
+    mp.set_property_bool("user-data/zh-prefs/pause-on-minimize", global_prefs.pause_on_minimize)
 end
 
 local function load_global_prefs()
@@ -220,6 +253,12 @@ local function load_global_prefs()
         end
         if type(parsed.auto_skip_oped) == "boolean" then
             global_prefs.auto_skip_oped = parsed.auto_skip_oped
+        end
+        if type(parsed.single_instance) == "boolean" then
+            global_prefs.single_instance = parsed.single_instance
+        end
+        if type(parsed.pause_on_minimize) == "boolean" then
+            global_prefs.pause_on_minimize = parsed.pause_on_minimize
         end
         global_applying = false
     end
@@ -244,6 +283,8 @@ local function flush_global_prefs()
         mute = mp.get_property_bool("mute", false),
         hold_speed = global_prefs.hold_speed,
         auto_skip_oped = global_prefs.auto_skip_oped,
+        single_instance = global_prefs.single_instance,
+        pause_on_minimize = global_prefs.pause_on_minimize,
     })
 end
 
@@ -590,8 +631,71 @@ mp.register_script_message("modernz-ui/set-icon-theme", function(theme)
     apply_modernz_opt("icon_theme", "icon-theme", theme, "控制条图标主题已切换并保存：")
 end)
 
+-- 单实例模式运行时热启停（配合 osdep/main-fn-win.c 启动前无闪烁转发）
+mp.register_script_message("video-prefs/toggle-single-instance", function()
+    global_prefs.single_instance = not global_prefs.single_instance
+    sync_pref_user_data()
+    global_dirty = true
+    flush_global_prefs()
+    local cur_ipc = mp.get_property("input-ipc-server", "")
+    if global_prefs.single_instance then
+        if cur_ipc == "" then
+            mp.set_property("input-ipc-server", SINGLE_PIPE_NAME)
+        end
+        mp.osd_message("单实例模式：已开启（双击新视频将复用当前窗口）", 2.5)
+    else
+        if cur_ipc == SINGLE_PIPE_NAME then
+            mp.set_property("input-ipc-server", "")
+        end
+        mp.osd_message("单实例模式：已关闭（允许同时打开多个窗口）", 2.5)
+    end
+end)
+
+-- 最小化时自动暂停 / 恢复窗口时自动续播（纯音频不误停，且尊重手动暂停）
+local minimize_auto_paused = false
+
+local function is_playing_video_track()
+    return mp.get_property_bool("current-tracks/video/selected", false)
+        and not mp.get_property_bool("current-tracks/video/image", false)
+end
+
+local function on_window_minimized(_, minimized)
+    if minimized then
+        if global_prefs.pause_on_minimize
+            and not mp.get_property_bool("idle-active", true)
+            and not mp.get_property_bool("pause", false)
+            and is_playing_video_track()
+        then
+            minimize_auto_paused = true
+            mp.set_property_bool("pause", true)
+        end
+    else
+        if minimize_auto_paused then
+            minimize_auto_paused = false
+            if global_prefs.pause_on_minimize
+                and not mp.get_property_bool("idle-active", true)
+                and mp.get_property_bool("pause", false)
+            then
+                mp.set_property_bool("pause", false)
+            end
+        end
+    end
+end
+
+mp.register_script_message("video-prefs/toggle-pause-on-minimize", function()
+    global_prefs.pause_on_minimize = not global_prefs.pause_on_minimize
+    if not global_prefs.pause_on_minimize then
+        minimize_auto_paused = false
+    end
+    sync_pref_user_data()
+    global_dirty = true
+    flush_global_prefs()
+    mp.osd_message("最小化时自动暂停：" .. (global_prefs.pause_on_minimize and "已开启" or "已关闭"), 2)
+end)
+
 local function on_file_loaded()
     skipped_chapters = {}
+    minimize_auto_paused = false
     apply_video_sub_prefs()
     mp.add_timeout(0.15, function()
         check_auto_skip_oped(nil)
@@ -600,6 +704,7 @@ end
 
 local function on_end_file()
     restore_hold_speed(false)
+    minimize_auto_paused = false
     flush_sub_prefs()
     current_key = nil
     skipped_chapters = {}
@@ -626,8 +731,11 @@ mp.observe_property("mute", "bool", schedule_global_prefs_save)
 mp.observe_property("pause", "bool", function(_, paused)
     if paused then
         restore_hold_speed(false)
+    else
+        minimize_auto_paused = false
     end
 end)
+mp.observe_property("window-minimized", "bool", on_window_minimized)
 mp.observe_property("chapter", "number", function(_, ch)
     check_auto_skip_oped(ch)
 end)

@@ -60,6 +60,9 @@ local state = {
     full_flushed_done = 0,
     active_job = nil,
     monitor_timer = nil,
+    export_proc = nil,
+    preview_proc = nil,
+    full_proc = nil,
 }
 
 local function set_busy(busy, status_text)
@@ -87,6 +90,24 @@ local function stop_monitor_timer()
     if state.monitor_timer then
         state.monitor_timer:kill()
         state.monitor_timer = nil
+    end
+end
+
+local function abort_active_procs()
+    for _, key in ipairs({ "export_proc", "preview_proc", "full_proc" }) do
+        local proc = state[key]
+        if proc then
+            state[key] = nil
+            if mp.abort_async_command then
+                pcall(mp.abort_async_command, proc)
+            end
+        end
+    end
+end
+
+local function cleanup_partial_output()
+    if not state.full_done and state.active_job and state.active_job.output_sub then
+        os.remove(state.active_job.output_sub)
     end
 end
 
@@ -388,7 +409,8 @@ local function run_preview_window(job, anchor_ms, before_n, after_n)
     state.preview_busy = true
     local target_ms = math.max(0, math.floor(anchor_ms or 0))
 
-    mp.command_native_async({
+    local proc
+    proc = mp.command_native_async({
         name = "subprocess",
         playback_only = false,
         capture_stdout = true,
@@ -400,6 +422,9 @@ local function run_preview_window(job, anchor_ms, before_n, after_n)
             "--cache", job.preview_cache,
         }),
     }, function(success, res, _)
+        if state.preview_proc == proc then
+            state.preview_proc = nil
+        end
         state.preview_busy = false
         if job.id ~= state.job_id or state.full_done or not success or not res then
             return
@@ -436,6 +461,7 @@ local function run_preview_window(job, anchor_ms, before_n, after_n)
             end
         end
     end)
+    state.preview_proc = proc
 end
 
 local function monitor_translation()
@@ -495,6 +521,7 @@ local function launch_dual_stage(input_sub, output_sub, source_ext, video_title,
     state.job_id = state.job_id + 1
     local job_id = state.job_id
 
+    abort_active_procs()
     stop_monitor_timer()
     cleanup_temp_files()
 
@@ -529,7 +556,8 @@ local function launch_dual_stage(input_sub, output_sub, source_ext, video_title,
     state.monitor_timer = mp.add_periodic_timer(1.5, monitor_translation)
 
     -- Stage 2: Full-subtitle context translation with live SSE streaming flush
-    mp.command_native_async({
+    local full_proc
+    full_proc = mp.command_native_async({
         name = "subprocess",
         playback_only = false,
         capture_stdout = true,
@@ -538,6 +566,9 @@ local function launch_dual_stage(input_sub, output_sub, source_ext, video_title,
             "--progress-file", progress_file,
         }),
     }, function(success, res, err)
+        if state.full_proc == full_proc then
+            state.full_proc = nil
+        end
         if cleanup_input and input_sub then
             os.remove(input_sub)
         end
@@ -613,6 +644,7 @@ local function launch_dual_stage(input_sub, output_sub, source_ext, video_title,
         msg.error("AI subtitle translation failed: " .. reason)
         show_osd("AI 字幕翻译失败: " .. reason, 6)
     end)
+    state.full_proc = full_proc
 end
 
 local function has_sub_track_id(target_sid)
@@ -628,13 +660,70 @@ local function has_sub_track_id(target_sid)
     return false
 end
 
-local function start_translate(explicit_sid_str, force_str)
-    if state.busy then
-        show_osd("AI 字幕翻译正在进行中，请稍候...", 3)
+local function abort_current_translation(silent)
+    state.job_id = state.job_id + 1
+    abort_active_procs()
+    stop_monitor_timer()
+    cleanup_partial_output()
+    cleanup_temp_files()
+    if state.active_ai_sid > 0 and not state.full_done then
+        remove_ai_sub_tracks({ state.active_ai_path }, nil)
+        set_active_ai_sub(0, "")
+    end
+    reset_job_state(false)
+    set_busy(false, "")
+    if not silent then
+        show_osd("已取消 AI 字幕翻译", 3)
+    end
+end
+
+local function cancel_translate()
+    if not state.busy then
+        show_osd("当前没有正在进行的 AI 字幕翻译", 2.5)
         return
     end
+    abort_current_translation(false)
+end
 
-    local force = (force_str == "force")
+local function clear_cache()
+    if state.busy then
+        show_osd("AI 字幕翻译进行中，请先取消后再清理缓存", 3)
+        return
+    end
+    local files = utils.readdir(PATHS.cache_dir, "files") or {}
+    local removed = 0
+    for _, name in ipairs(files) do
+        if os.remove(utils.join_path(PATHS.cache_dir, name)) then
+            removed = removed + 1
+        end
+    end
+    if removed > 0 then
+        show_osd(string.format("已清理 %d 个 AI 字幕缓存文件", removed), 3)
+    else
+        show_osd("当前没有可清理的 AI 字幕缓存", 2.5)
+    end
+end
+
+local function start_translate(explicit_sid_str, force_str)
+    local retranslate = (force_str == "retranslate")
+    local force = (force_str == "force") or retranslate
+
+    if state.busy then
+        if retranslate then
+            abort_current_translation(true)
+        else
+            show_osd("AI 字幕翻译正在进行中，请稍候...", 3)
+            return
+        end
+    end
+
+    if retranslate and state.active_ai_path and state.active_ai_path ~= "" then
+        os.remove(state.active_ai_path)
+        remove_ai_sub_tracks({ state.active_ai_path }, PATHS.cache_dir)
+        set_active_ai_sub(0, "")
+        state.full_done = false
+    end
+
     if not force and state.active_ai_sid and state.active_ai_sid > 0 then
         if has_sub_track_id(state.active_ai_sid) then
             local cur_sid = mp.get_property_native("sid")
@@ -663,27 +752,62 @@ local function start_translate(explicit_sid_str, force_str)
     local ext_path = track["external-filename"]
     local is_local_ext = track.external and ext_path and ext_path ~= "" and not common.is_url(ext_path)
 
+    local source_ext = ".ass"
     if is_local_ext then
         local ext = ext_path:match("(%.[^%.\\/]+)$")
         ext = ext and ext:lower() or ".srt"
         if ext ~= ".ass" and ext ~= ".ssa" and ext ~= ".vtt" and ext ~= ".srt" then
             ext = ".srt"
         end
-        local output_sub = compute_output_path(cfg, ext, track.id)
-        launch_dual_stage(ext_path, output_sub, ext, video_title, target_lang, false)
+        source_ext = ext
+    end
+
+    local output_sub = compute_output_path(cfg, source_ext, track.id)
+
+    -- Reuse complete cached translation on disk unless force/retranslate was requested
+    if not force then
+        local finfo = utils.file_info(output_sub)
+        if finfo and finfo.is_file and (finfo.size or 0) > 0 then
+            state.full_done = true
+            state.preview_disabled = true
+            state.preview_sid = nil
+            state.full_sid = replace_and_select_sub(
+                output_sub,
+                "AI 译文 (" .. target_lang .. ")",
+                { output_sub },
+                PATHS.cache_dir
+            )
+            show_osd("已加载缓存的 AI 译文（可在右键字幕菜单中重新翻译）", 3.5)
+            return
+        end
+    else
+        os.remove(output_sub)
+    end
+
+    if is_local_ext then
+        launch_dual_stage(ext_path, output_sub, source_ext, video_title, target_lang, false)
         return
     end
 
     -- Embedded text subtitle: export full track to temporary .ass via built-in export-subtitle command
+    state.job_id = state.job_id + 1
+    local export_job_id = state.job_id
     set_busy(true, "提取字幕中...")
     show_osd("正在提取内封字幕...", 4)
     local temp_export = utils.join_path(
         PATHS.temp_root,
         string.format("mpv-ai-sub-export-%s-%d.ass", fnv1a_hex(tostring(os.time()) .. video_title), track.id)
     )
-    local output_sub = compute_output_path(cfg, ".ass", track.id)
 
-    mp.command_native_async({ "export-subtitle", tostring(track.id), temp_export }, function(ok, _, e)
+    local export_proc
+    export_proc = mp.command_native_async({ "export-subtitle", tostring(track.id), temp_export }, function(ok, _, e)
+        if state.export_proc == export_proc then
+            state.export_proc = nil
+        end
+        if export_job_id ~= state.job_id then
+            os.remove(temp_export)
+            return
+        end
         if not ok then
             set_busy(false, "")
             os.remove(temp_export)
@@ -692,6 +816,7 @@ local function start_translate(explicit_sid_str, force_str)
         end
         launch_dual_stage(temp_export, output_sub, ".ass", video_title, target_lang, true)
     end)
+    state.export_proc = export_proc
 end
 
 open_settings = function()
@@ -758,6 +883,8 @@ mp.set_property("user-data/ai-sub/cache-dir", PATHS.cache_dir or "")
 mp.register_event("seek", monitor_translation)
 mp.register_event("end-file", function()
     state.job_id = state.job_id + 1
+    abort_active_procs()
+    cleanup_partial_output()
     reset_job_state(true)
     set_active_ai_sub(0, "")
     stop_monitor_timer()
@@ -769,3 +896,8 @@ end)
 
 mp.register_script_message("ai-sub/settings", open_settings)
 mp.register_script_message("ai-sub/translate", start_translate)
+mp.register_script_message("ai-sub/cancel", cancel_translate)
+mp.register_script_message("ai-sub/retranslate", function()
+    start_translate("", "retranslate")
+end)
+mp.register_script_message("ai-sub/clear-cache", clear_cache)

@@ -222,6 +222,8 @@ local function get_ai_sub_info(getter, include_status)
         if type(status) ~= "string" then
             status = ""
         end
+        info.busy = busy
+        info.status = status
         info.title = busy
             and (status ~= "" and ("AI 字幕翻译（" .. status .. "）") or "AI 字幕翻译（翻译中...）")
             or "AI 字幕翻译"
@@ -278,7 +280,12 @@ local function select_track(property, type, prompt, warning, keep_open, with_ai_
 
         if with_ai_sub then
             local ai_selected = (type == "sub" and ai.active_sid > 0 and track_id == ai.active_sid)
-            items[1] = (ai_selected and "● " or "○ ") .. ai.title
+            local ai_label = ai.busy
+                and (ai.status ~= ""
+                    and ("AI 字幕翻译（" .. ai.status .. " · 点击取消）")
+                    or "AI 字幕翻译（翻译中 · 点击取消）")
+                or ai.title
+            items[1] = (ai_selected and "● " or "○ ") .. ai_label
             offset = 1
             if not default_item and ai_selected then
                 default_item = 1
@@ -308,7 +315,7 @@ local function select_track(property, type, prompt, warning, keep_open, with_ai_
             keep_open = keep_open,
             submit = function (id)
                 if with_ai_sub and id == 1 then
-                    mp.commandv("script-message", "ai-sub/translate")
+                    mp.commandv("script-message", ai.busy and "ai-sub/cancel" or "ai-sub/translate")
                     return
                 end
                 local track = tracks[id - offset]
@@ -1208,6 +1215,17 @@ local function tracks(property, track_type)
             ai_item.state = {"checked"}
         end
         items[#items + 1] = ai_item
+        if ai.busy then
+            items[#items + 1] = {
+                title = "取消 AI 字幕翻译",
+                cmd = "script-message ai-sub/cancel",
+            }
+        elseif ai.active_sid > 0 then
+            items[#items + 1] = {
+                title = "重新 AI 翻译（忽略缓存）",
+                cmd = "script-message ai-sub/retranslate",
+            }
+        end
         items[#items + 1] = {
             title = "AI 字幕翻译设置...",
             cmd = "script-message ai-sub/settings",

@@ -20,6 +20,7 @@ pub fn normalize_reasoning_effort(effort: &str) -> Option<&'static str> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn build_request_json(
     doc: &SubDoc,
     start_idx: usize,
@@ -28,6 +29,7 @@ pub fn build_request_json(
     target_lang: &str,
     model: &str,
     reasoning_effort: &str,
+    glossary: &str,
     stream: bool,
     context_count: usize,
 ) -> Option<String> {
@@ -57,6 +59,11 @@ pub fn build_request_json(
          3. 如果某条原字幕包含多行，在译文中用 `\\n`（字面反斜杠加n）表示换行，保持每条编号占单独一行。\n\
          4. 只输出翻译后的 [编号] 字幕行，不要输出任何解释、开场白或 Markdown 代码块标记。",
     );
+    let clean_glossary = glossary.trim();
+    if !clean_glossary.is_empty() {
+        sys_prompt.push_str("\n\n用户自定义术语对照与翻译要求（请严格遵守）：\n");
+        sys_prompt.push_str(clean_glossary);
+    }
 
     let mut user_prompt = String::new();
     if start_idx > 0 && context_count > 0 {
@@ -332,10 +339,26 @@ mod tests {
     fn test_prompt_sse_and_numbered_apply() {
         let srt = "1\n00:00:01,000 --> 00:00:03,000\nHello\n\n2\n00:00:04,000 --> 00:00:06,000\nLine A\nLine B\n";
         let mut doc = SubDoc::parse_bytes(srt.as_bytes(), Some("a.srt")).unwrap();
-        let req = build_request_json(&doc, 0, 2, "My Movie", "简体中文", "gpt-4o-mini", "low", true, 0).unwrap();
+        let req = build_request_json(
+            &doc,
+            0,
+            2,
+            "My Movie",
+            "简体中文",
+            "gpt-4o-mini",
+            "low",
+            "Stark=斯塔克",
+            true,
+            0,
+        )
+        .unwrap();
         let parsed: Value = serde_json::from_str(&req).unwrap();
         assert_eq!(parsed["reasoning_effort"], "low");
         assert!(parsed.get("temperature").is_none()); // thinking active omits temperature
+        assert!(parsed["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Stark=斯塔克"));
 
         let mut delta = String::new();
         let mut fr = None;

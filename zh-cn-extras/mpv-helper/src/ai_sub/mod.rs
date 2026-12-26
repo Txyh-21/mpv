@@ -200,6 +200,7 @@ mod runner {
                     &target_lang,
                     &cfg.model,
                     &cfg.reasoning_effort,
+                    &cfg.glossary,
                     true,
                     5,
                 ) else {
@@ -282,6 +283,7 @@ mod runner {
                 &target_lang,
                 &cfg.model,
                 &cfg.reasoning_effort,
+                &cfg.glossary,
                 true,
                 ctx_count,
             ) else {

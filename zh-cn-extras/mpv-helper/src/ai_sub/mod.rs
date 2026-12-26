@@ -27,7 +27,7 @@ mod runner {
     use super::subtitle::SubDoc;
 
     fn save_preview_cache(cache_path: &Path, doc: &SubDoc) {
-        if let Some(parent) = cache_path.parent() {
+        if let Some(parent) = cache_path.parent().filter(|p| !p.as_os_str().is_empty()) {
             let _ = fs::create_dir_all(parent);
         }
         let Ok(mut fp) = File::create(cache_path) else {
@@ -125,7 +125,7 @@ mod runner {
             emit_error("字幕解析失败或没有可翻译的对白条目");
             return 1;
         }
-        if let Some(parent) = output_path.parent() {
+        if let Some(parent) = output_path.parent().filter(|p| !p.as_os_str().is_empty()) {
             let _ = fs::create_dir_all(parent);
         }
 
@@ -322,11 +322,11 @@ mod runner {
             let applied = apply_numbered_translations(&mut doc, &resp.content);
             let next_missing = doc.first_missing_index();
             if next_missing > last_flushed && next_missing > 0 {
-                last_flushed = next_missing;
                 if doc
                     .write_atomic(output_path, bilingual, cfg.preserve_ass_styles)
                     .is_ok()
                 {
+                    last_flushed = next_missing;
                     if let Some(pf) = progress_file {
                         write_progress_file_atomic(
                             pf,

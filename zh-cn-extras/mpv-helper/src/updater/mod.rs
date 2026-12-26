@@ -18,6 +18,24 @@ fn default_install_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+/// Normalizes `--install-dir` while preserving Windows drive roots such as `C:\`.
+pub fn normalize_install_dir(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let stripped = trimmed.trim_end_matches(['\\', '/']);
+    if stripped.is_empty() {
+        return None;
+    }
+    let b = stripped.as_bytes();
+    if b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        Some(PathBuf::from(format!("{stripped}\\")))
+    } else {
+        Some(PathBuf::from(stripped))
+    }
+}
+
 #[cfg(windows)]
 pub fn run(args: &[String]) -> i32 {
     use crate::win32::{parse_owner_hwnd, write_stdout_utf8};
@@ -34,7 +52,9 @@ pub fn run(args: &[String]) -> i32 {
     while i < args.len() {
         let a = &args[i];
         if a.eq_ignore_ascii_case("--install-dir") && i + 1 < args.len() {
-            install_dir = PathBuf::from(args[i + 1].trim_end_matches(['\\', '/']));
+            if let Some(dir) = normalize_install_dir(&args[i + 1]) {
+                install_dir = dir;
+            }
             i += 2;
         } else if a.eq_ignore_ascii_case("--repo") && i + 1 < args.len() {
             let r = args[i + 1].trim();
@@ -85,4 +105,21 @@ pub fn run(_args: &[String]) -> i32 {
     let _ = default_install_dir();
     eprintln!("updater mode is only supported on Windows");
     1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_normalize_install_dir_drive_root() {
+        assert_eq!(normalize_install_dir("C:\\"), Some(PathBuf::from("C:\\")));
+        assert_eq!(normalize_install_dir("D:/"), Some(PathBuf::from("D:\\")));
+        assert_eq!(
+            normalize_install_dir("C:\\mpv\\"),
+            Some(PathBuf::from("C:\\mpv"))
+        );
+        assert_eq!(normalize_install_dir(""), None);
+        assert_eq!(normalize_install_dir("\\\\"), None);
+    }
 }

@@ -8,7 +8,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use windows_sys::Win32::Networking::WinHttp::ERROR_WINHTTP_TIMEOUT;
 
-use crate::win32::net::{resolve_proxy, run_hidden_cmd_capture, ResolvedProxy, WinHttpRequest};
+use crate::win32::net::{
+    resolve_proxy, run_curl_capture, ReadChunkError, ResolvedProxy, WinHttpRequest,
+};
 use crate::win32::{replace_file_atomic, write_stdout_utf8};
 
 use super::openai::{
@@ -50,12 +52,12 @@ impl<'a> StreamFlushCtx<'a> {
         if !should_flush {
             return;
         }
-        self.last_flushed = contig;
         if self
             .doc
             .write_atomic(self.out_path, self.bilingual, self.preserve_ass)
             .is_ok()
         {
+            self.last_flushed = contig;
             if let Some(pf) = self.progress_file {
                 let cov_end_ms = self.doc.entries[contig - 1].end_ms;
                 write_progress_file_atomic(pf, contig, self.doc.entries.len(), cov_end_ms);
@@ -65,7 +67,7 @@ impl<'a> StreamFlushCtx<'a> {
 }
 
 pub fn write_progress_file_atomic(path: &Path, done: usize, total: usize, cov_end_ms: i64) {
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         let _ = fs::create_dir_all(parent);
     }
     let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
@@ -139,21 +141,36 @@ fn curl_socks_chat_request(
     ));
     fs::write(&tmp_req, req_json.as_bytes()).map_err(|_| "无法写入临时请求文件".to_string())?;
 
-    let auth = if !api_key.is_empty() {
-        format!("-H \"Authorization: Bearer {api_key}\" ")
+    let auth_hdr = if !api_key.is_empty() {
+        Some(format!("Authorization: Bearer {api_key}"))
     } else {
-        String::new()
+        None
     };
-    let cmd = format!(
-        "curl.exe -sS -X POST --proxy \"{socks_proxy}\" -H \"Content-Type: application/json\" \
-         {auth}--data-binary \"@{}\" \"{endpoint_url}\"",
-        tmp_req.display()
-    );
-    let ran = run_hidden_cmd_capture(&cmd, 300_000, true);
+    let data_arg = format!("@{}", tmp_req.display());
+    let mut args = vec![
+        "-sS",
+        "--connect-timeout",
+        "30",
+        "--max-time",
+        "300",
+        "-X",
+        "POST",
+        "--proxy",
+        socks_proxy,
+        "-H",
+        "Content-Type: application/json",
+    ];
+    if let Some(ref ah) = auth_hdr {
+        args.push("-H");
+        args.push(ah);
+    }
+    args.extend_from_slice(&["--data-binary", &data_arg, endpoint_url]);
+
+    let ran = run_curl_capture(&args, 310_000, true);
     let _ = fs::remove_file(&tmp_req);
 
     let Some((raw, _)) = ran else {
-        return Err("启动系统 curl.exe 通过 SOCKS 代理请求失败".into());
+        return Err("启动系统 curl.exe 通过 SOCKS 代理请求失败或超时".into());
     };
     let text = String::from_utf8_lossy(&raw);
     let mut content = String::new();
@@ -182,6 +199,38 @@ fn curl_socks_chat_request(
     Err("通过 SOCKS 代理请求 API 失败或返回内容无效".into())
 }
 
+#[allow(clippy::too_many_arguments)]
+fn process_sse_line(
+    line_bytes: &[u8],
+    saw_sse: &mut bool,
+    content: &mut String,
+    finish_reason: &mut Option<String>,
+    total_entries: usize,
+    base_done: usize,
+    last_reported: &mut usize,
+    sctx: &mut Option<&mut StreamFlushCtx<'_>>,
+) {
+    if line_bytes.is_empty() {
+        return;
+    }
+    let line = String::from_utf8_lossy(line_bytes);
+    if line.starts_with("data:") {
+        *saw_sse = true;
+        if parse_sse_chunk(&line, content, finish_reason) {
+            let cur_lines = count_numbered_lines(content);
+            if total_entries > 0 && cur_lines >= *last_reported + 8 {
+                *last_reported = cur_lines;
+                let done_now = (base_done + cur_lines).min(total_entries);
+                let pct = ((done_now * 95) / total_entries) as u32;
+                emit_progress(pct, &format!("AI 翻译中 ({done_now}/{total_entries})"));
+                if let Some(ctx) = sctx.as_deref_mut() {
+                    ctx.flush_if_ready(content);
+                }
+            }
+        }
+    }
+}
+
 fn winhttp_chat_request(
     endpoint_url: &str,
     api_key: &str,
@@ -203,8 +252,9 @@ fn winhttp_chat_request(
     )
     .map_err(|ec| format!("初始化 API 连接失败 (WinHTTP {ec})"))?;
 
-    let mut headers =
-        String::from("Content-Type: application/json\r\nAccept: text/event-stream, application/json\r\n");
+    let mut headers = String::from(
+        "Content-Type: application/json\r\nAccept: text/event-stream, application/json\r\n",
+    );
     if !api_key.is_empty() {
         headers.push_str("Authorization: Bearer ");
         headers.push_str(api_key);
@@ -227,7 +277,7 @@ fn winhttp_chat_request(
     let mut saw_sse = false;
     let mut last_reported = 0usize;
 
-    let _ = req.read_chunks::<(), _>(|chunk| {
+    let read_res = req.read_chunks::<(), _>(|chunk| {
         raw_resp.extend_from_slice(chunk);
         if (200..300).contains(&status_code) {
             for &b in chunk {
@@ -235,26 +285,16 @@ fn winhttp_chat_request(
                     continue;
                 }
                 if b == b'\n' {
-                    if let Ok(line) = std::str::from_utf8(&line_buf) {
-                        if line.starts_with("data:") {
-                            saw_sse = true;
-                            if parse_sse_chunk(line, &mut content, &mut finish_reason) {
-                                let cur_lines = count_numbered_lines(&content);
-                                if total_entries > 0 && cur_lines >= last_reported + 8 {
-                                    last_reported = cur_lines;
-                                    let done_now = (base_done + cur_lines).min(total_entries);
-                                    let pct = ((done_now * 95) / total_entries) as u32;
-                                    emit_progress(
-                                        pct,
-                                        &format!("AI 翻译中 ({done_now}/{total_entries})"),
-                                    );
-                                    if let Some(ctx) = sctx.as_deref_mut() {
-                                        ctx.flush_if_ready(&content);
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    process_sse_line(
+                        &line_buf,
+                        &mut saw_sse,
+                        &mut content,
+                        &mut finish_reason,
+                        total_entries,
+                        base_done,
+                        &mut last_reported,
+                        &mut sctx,
+                    );
                     line_buf.clear();
                 } else {
                     line_buf.push(b);
@@ -264,6 +304,21 @@ fn winhttp_chat_request(
         Ok(true)
     });
 
+    // Flush any trailing SSE line without a final newline at EOF
+    if (200..300).contains(&status_code) && !line_buf.is_empty() {
+        process_sse_line(
+            &line_buf,
+            &mut saw_sse,
+            &mut content,
+            &mut finish_reason,
+            total_entries,
+            base_done,
+            &mut last_reported,
+            &mut sctx,
+        );
+        line_buf.clear();
+    }
+
     if !(200..300).contains(&status_code) {
         return Err(match status_code {
             401 | 403 => format!("API 鉴权失败 (HTTP {status_code})，请检查 API Key"),
@@ -271,6 +326,15 @@ fn winhttp_chat_request(
             404 => "API 接口地址或模型不存在 (HTTP 404)".into(),
             _ => format!("API 返回错误 (HTTP {status_code})"),
         });
+    }
+
+    if let Err(ReadChunkError::WinHttp(ec)) = read_res {
+        if ec == ERROR_WINHTTP_TIMEOUT {
+            return Err("流式响应超时，请检查网络、代理或模型响应速度".into());
+        }
+        if content.is_empty() || finish_reason.is_none() {
+            return Err(format!("读取 API 响应中断 (WinHTTP {ec})，请检查网络或代理设置"));
+        }
     }
 
     if !saw_sse && !raw_resp.is_empty() {

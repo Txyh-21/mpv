@@ -63,7 +63,11 @@ pub fn build_request_json(
         let ctx_start = start_idx.saturating_sub(context_count);
         user_prompt.push_str("以下是前文已翻译的上下文（仅供参考，请勿重复输出这些编号）：\n");
         for e in &doc.entries[ctx_start..start_idx] {
-            let text = e.trans_text.as_deref().unwrap_or(&e.orig_text);
+            let text = e
+                .trans_text
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&e.orig_text);
             push_numbered_line(&mut user_prompt, e.id, text);
         }
         user_prompt.push_str("\n请从下面开始继续翻译：\n");
@@ -139,6 +143,36 @@ pub fn check_test_reply(reply: &str) -> bool {
     low.contains("success")
 }
 
+pub fn clean_test_reply(raw: &str) -> String {
+    const MAX_BYTES: usize = 200;
+    let cleaned = raw.replace("&nbsp;", " ");
+    let mut out = String::new();
+    for part in cleaned.split_whitespace() {
+        if !out.is_empty() {
+            if out.len() + 1 > MAX_BYTES {
+                break;
+            }
+            out.push(' ');
+        }
+        let rem = MAX_BYTES.saturating_sub(out.len());
+        if part.len() <= rem {
+            out.push_str(part);
+        } else {
+            // Truncate safely on a UTF-8 char boundary so a single huge token cannot overflow the label
+            let mut cut = 0usize;
+            for (idx, ch) in part.char_indices() {
+                if idx + ch.len_utf8() > rem {
+                    break;
+                }
+                cut = idx + ch.len_utf8();
+            }
+            out.push_str(&part[..cut]);
+            break;
+        }
+    }
+    out
+}
+
 fn unescape_literal_newlines(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars().peekable();
@@ -189,13 +223,18 @@ pub fn apply_numbered_translations(doc: &mut SubDoc, ai_text: &str) -> usize {
             Some((id, content))
         });
 
-        if let Some((id, content)) = parsed.filter(|(id, _)| *id >= 1 && *id <= doc.entries.len()) {
+        if let Some((id, content)) = parsed {
             if commit_entry(doc, cur_id, &cur_val) {
                 applied += 1;
             }
-            cur_id = id;
             cur_val.clear();
-            cur_val.push_str(content);
+            if id >= 1 && id <= doc.entries.len() {
+                cur_id = id;
+                cur_val.push_str(content);
+            } else {
+                // Out-of-range numbered line: drop instead of appending to the previous subtitle
+                cur_id = 0;
+            }
         } else if cur_id >= 1 && !s.is_empty() {
             if !cur_val.is_empty() {
                 cur_val.push('\n');
@@ -301,7 +340,7 @@ mod tests {
         let mut delta = String::new();
         let mut fr = None;
         assert!(parse_sse_chunk(
-            r#"data: {"choices":[{"delta":{"content":"[1] 你好\n[2] 第一行\\n第二行"},"finish_reason":"stop"}]}"#,
+            r#"data: {"choices":[{"delta":{"content":"[1] 你好\n[2] 第一行\\n第二行\n[99999] 越界幻觉"},"finish_reason":"stop"}]}"#,
             &mut delta,
             &mut fr
         ));
@@ -315,5 +354,10 @@ mod tests {
         assert!(check_test_reply("Success!"));
         assert!(!check_test_reply("failed to connect"));
         assert!(!check_test_reply(""));
+
+        let huge_zh = "测".repeat(120); // 360 bytes without spaces
+        let cleaned = clean_test_reply(&huge_zh);
+        assert!(cleaned.len() <= 200);
+        assert!(cleaned.chars().all(|c| c == '测'));
     }
 }

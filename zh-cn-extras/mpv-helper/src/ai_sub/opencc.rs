@@ -136,25 +136,24 @@ impl OpenccDict {
             return input.to_string();
         }
         let mut out = String::with_capacity(input.len());
+        let mut ends: Vec<usize> = Vec::with_capacity(32);
         let mut pos = 0;
         let len = input.len();
 
         while pos < len {
             let tail = &input[pos..];
-            // Collect UTF-8 char end offsets up to max_key_bytes
-            let mut ends = [0usize; 32];
-            let mut n_ends = 0usize;
+            // Collect UTF-8 char end offsets up to max_key_bytes (no fixed 32-char cap)
+            ends.clear();
             for (rel_idx, ch) in tail.char_indices() {
                 let end = rel_idx + ch.len_utf8();
-                if end > self.max_key_bytes || n_ends >= ends.len() {
+                if end > self.max_key_bytes {
                     break;
                 }
-                ends[n_ends] = end;
-                n_ends += 1;
+                ends.push(end);
             }
 
             let mut matched = None;
-            for &end in ends[..n_ends].iter().rev() {
+            for &end in ends.iter().rev() {
                 if let Some(val) = self.map.get(&tail[..end]) {
                     matched = Some((val.as_str(), end));
                     break;
@@ -192,11 +191,17 @@ mod tests {
         assert_eq!(can_use_local_opencc(&doc, "繁体中文"), Some(false));
         assert_eq!(can_use_local_opencc(&doc, "英语"), None);
 
+        let long_key = "a".repeat(40);
         let dict_file = std::env::temp_dir().join("mpv_helper_test_opencc.txt");
-        fs::write(&dict_file, "软件\t軟體\n软\t軟\n这\t這\n个\t個\n").unwrap();
+        fs::write(
+            &dict_file,
+            format!("软件\t軟體\n软\t軟\n这\t這\n个\t個\n{long_key}\tLONG_MATCH\n"),
+        )
+        .unwrap();
         let mut dict = OpenccDict::new();
         assert!(dict.load_file(&dict_file));
         assert_eq!(dict.convert("这个软件"), "這個軟體");
+        assert_eq!(dict.convert(&long_key), "LONG_MATCH");
         dict.convert_doc(&mut doc);
         assert!(doc.entries[0].trans_text.as_deref().unwrap().starts_with("這個軟體"));
         let _ = fs::remove_file(&dict_file);

@@ -109,15 +109,17 @@ jobs:
         uses: actions/cache@v4
         with:
           path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
+            .cargo-home/registry/index
+            .cargo-home/registry/cache
+            .cargo-home/git/db
             zh-cn-extras/mpv-helper/target
           key: win64-mpv-helper-rust-${{ hashFiles('zh-cn-extras/mpv-helper/Cargo.lock') }}
           restore-keys: |
             win64-mpv-helper-rust-
 
       - name: Bundle ModernZ (zh-CN) and thumbfast into portable_config
+        env:
+          CARGO_HOME: ${{ github.workspace }}/.cargo-home
         run: |
           mkdir -p /tmp/mpv-extras
           git clone --depth=1 https://github.com/Samillion/ModernZ.git /tmp/mpv-extras/ModernZ
@@ -178,11 +180,22 @@ jobs:
              "${CFG_DIR}/ai-sub-dict/"
 
           # Unified native Win32 helper in Rust (dialog, self-updater with resumable download, AI/OpenCC subtitle translator)
-          CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER="${FFBUILD_CROSS_PREFIX}gcc" \
-            cargo build --manifest-path zh-cn-extras/mpv-helper/Cargo.toml \
+          HOST_TRIPLE=$(rustc -vV | sed -n 's/^host: //p')
+          cargo test --manifest-path zh-cn-extras/mpv-helper/Cargo.toml \
+            --locked --target "${HOST_TRIPLE}"
+
+          RUST_TARGET_ENV=$(printf '%s' "${FFBUILD_RUST_TARGET}" | tr '[:lower:]-' '[:upper:]_')
+          export "CARGO_TARGET_${RUST_TARGET_ENV}_LINKER=${FFBUILD_CROSS_PREFIX}gcc"
+          cargo build --manifest-path zh-cn-extras/mpv-helper/Cargo.toml \
             --release --locked --target "${FFBUILD_RUST_TARGET}"
           cp "zh-cn-extras/mpv-helper/target/${FFBUILD_RUST_TARGET}/release/mpv-helper.exe" artifact/
           ls -lh artifact/mpv-helper.exe
+
+          # Verify mpv-helper.exe links only against built-in Windows system DLLs
+          if "${FFBUILD_CROSS_PREFIX}objdump" -p artifact/mpv-helper.exe | grep -iE 'DLL Name:.*(libgcc|libwinpthread|libstdc\+\+)'; then
+            echo "ERROR: mpv-helper.exe linked against non-system MinGW runtime DLL!" >&2
+            exit 1
+          fi
 
           # Strip unnecessary docs/license files from end-user package
           rm -f artifact/*.md artifact/LICENSE*

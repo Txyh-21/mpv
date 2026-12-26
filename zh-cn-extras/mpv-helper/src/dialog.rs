@@ -94,7 +94,7 @@ mod imp {
     }
 
     fn normalize_existing_dir(raw: &str) -> Option<String> {
-        let trimmed = raw.trim();
+        let trimmed = raw.trim_matches(['\r', '\n']);
         if trimmed.is_empty() {
             return None;
         }
@@ -334,7 +334,7 @@ mod imp {
             return if CommDlgExtendedError() == 0 { 0 } else { 1 };
         }
 
-        let first_len = buf.iter().position(|&c| c == 0).unwrap_or(0);
+        let first_len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
         if first_len == 0 {
             return 0;
         }
@@ -347,7 +347,10 @@ mod imp {
         let mut idx = first_len + 1;
         let mut rc = 0;
         while idx < buf.len() && buf[idx] != 0 {
-            let rel_end = buf[idx..].iter().position(|&c| c == 0).unwrap_or(0);
+            let rel_end = buf[idx..]
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(buf.len() - idx);
             let name = String::from_utf16_lossy(&buf[idx..idx + rel_end]);
             if !write_stdout_utf8(&format!("{first}{sep}{name}\n")) {
                 rc = 1;

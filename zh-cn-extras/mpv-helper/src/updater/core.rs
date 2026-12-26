@@ -2,7 +2,8 @@
 //! - Reading/writing `portable_config/script-opts/updater.conf` & `version.txt`
 //! - Release tag extraction + percent-decoding from GitHub redirect `Location`
 //! - SHA-256 verification against `SHA256SUMS.txt`
-//! - Safe ZIP extraction preserving user configs, self-exe `.old` swap, and obsolete file cleanup
+//! - Safe ZIP extraction preserving user configs, self-exe `.old` swap, deferred `version.txt`,
+//!   writable precheck, and obsolete file cleanup
 
 use std::fs::{self, File};
 use std::io::{self, Read};
@@ -39,6 +40,8 @@ pub const OBSOLETE_FILES: &[&str] = &[
     "mpv-open-dialog.exe",
     "mpv-ai-sub.exe",
     "mpv-helper.exe.old",
+    "mpv.exe.old",
+    "mpv.com.old",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,9 +76,10 @@ pub fn config_path(install_dir: &Path) -> PathBuf {
 
 pub fn read_config(install_dir: &Path) -> UpdaterConfig {
     let mut cfg = UpdaterConfig::default();
-    let Ok(raw) = fs::read_to_string(config_path(install_dir)) else {
+    let Ok(bytes) = fs::read(config_path(install_dir)) else {
         return cfg;
     };
+    let raw = String::from_utf8_lossy(&bytes);
     let text = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
     for line in text.lines() {
         let s = line.trim();
@@ -100,7 +104,7 @@ pub fn read_config(install_dir: &Path) -> UpdaterConfig {
 
 pub fn save_config(install_dir: &Path, cfg: &UpdaterConfig) -> io::Result<()> {
     let path = config_path(install_dir);
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
     }
     let auto_check = if cfg.auto_check.is_empty() {
@@ -128,8 +132,9 @@ pub fn save_config(install_dir: &Path, cfg: &UpdaterConfig) -> io::Result<()> {
 
 pub fn read_local_version(install_dir: &Path) -> String {
     let path = install_dir.join("version.txt");
-    match fs::read_to_string(path) {
-        Ok(raw) => {
+    match fs::read(path) {
+        Ok(bytes) => {
+            let raw = String::from_utf8_lossy(&bytes);
             let trimmed = raw.strip_prefix('\u{feff}').unwrap_or(&raw).trim();
             if trimmed.is_empty() {
                 "未知".into()
@@ -145,7 +150,7 @@ pub fn write_last_check_timestamp(install_dir: &Path) {
     let path = install_dir
         .join("portable_config")
         .join(".last_update_check");
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         let _ = fs::create_dir_all(parent);
     }
     let now = SystemTime::now()
@@ -235,21 +240,37 @@ pub fn compute_file_sha256_hex(path: &Path) -> io::Result<String> {
 }
 
 /// Parses a standard `SHA256SUMS.txt` (`<hex>  <filename>`) and returns the uppercase hex digest
-/// matching `asset_name`.
+/// matching `asset_name`. Tolerates UTF-8 BOM and comment/single-token lines.
 pub fn parse_sha256sums(text: &str, asset_name: &str) -> Option<String> {
-    for line in text.lines() {
+    let clean = text.strip_prefix('\u{feff}').unwrap_or(text);
+    for line in clean.lines() {
         let trimmed = line.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
         let mut parts = trimmed.split_whitespace();
-        let hash = parts.next()?;
-        let name = parts.next()?.trim_start_matches('*');
+        let (Some(hash), Some(raw_name)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        let name = raw_name.trim_start_matches('*');
         if name == asset_name && hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Some(hash.to_ascii_uppercase());
         }
     }
     None
+}
+
+/// Checks whether `install_dir` is writable before terminating running `mpv.exe`.
+pub fn check_install_dir_writable(install_dir: &Path) -> Result<(), String> {
+    let probe = install_dir.join(format!(".mpv-update-probe-{}.tmp", std::process::id()));
+    File::create(&probe).map_err(|e| {
+        format!(
+            "安装目录无写入权限（{}）：{e}\n请以管理员身份运行，或将 mpv 移动到非系统受保护目录后重试。",
+            install_dir.display()
+        )
+    })?;
+    let _ = fs::remove_file(&probe);
+    Ok(())
 }
 
 fn is_preserved_relative(rel_slash: &str) -> bool {
@@ -278,62 +299,94 @@ fn sanitize_zip_rel_path(name: &str) -> Option<(PathBuf, String)> {
     Some((out, parts.join("/")))
 }
 
+fn extract_one_entry(
+    archive: &mut zip::ZipArchive<File>,
+    idx: usize,
+    install_dir: &Path,
+) -> Result<(), String> {
+    let mut entry = archive
+        .by_index(idx)
+        .map_err(|e| format!("读取压缩包条目失败：{e}"))?;
+    if entry.is_dir() {
+        return Ok(());
+    }
+    let Some((rel_path, rel_slash)) = sanitize_zip_rel_path(entry.name()) else {
+        return Ok(());
+    };
+
+    let dest = install_dir.join(&rel_path);
+    if is_preserved_relative(&rel_slash) && dest.exists() {
+        return Ok(());
+    }
+    if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("创建目录失败 ({}): {e}", parent.display()))?;
+    }
+
+    // Extract into a sibling temp file first so partial writes never corrupt destination
+    let mut tmp_name = dest.file_name().unwrap_or_default().to_os_string();
+    tmp_name.push(".new");
+    let tmp_path = dest.with_file_name(tmp_name);
+    {
+        let mut out = File::create(&tmp_path)
+            .map_err(|e| format!("写入文件失败 ({}): {e}", dest.display()))?;
+        if let Err(e) = io::copy(&mut entry, &mut out) {
+            drop(out);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("解压文件失败 ({}): {e}", dest.display()));
+        }
+    }
+
+    if install_tmp_over_dest(&tmp_path, &dest).is_err() {
+        // If dest is locked (e.g., running mpv-helper.exe), rename dest -> dest.old (or .old.<pid>) first
+        let mut old_name = dest.file_name().unwrap_or_default().to_os_string();
+        old_name.push(".old");
+        let old_path = dest.with_file_name(&old_name);
+        let _ = fs::remove_file(&old_path);
+        if rename_replace(&dest, &old_path).is_err() {
+            let mut fallback_name = old_name;
+            fallback_name.push(format!(".{}", std::process::id()));
+            let fallback_path = dest.with_file_name(fallback_name);
+            let _ = fs::remove_file(&fallback_path);
+            let _ = rename_replace(&dest, &fallback_path);
+        }
+        install_tmp_over_dest(&tmp_path, &dest).map_err(|e| {
+            let _ = fs::remove_file(&tmp_path);
+            format!("替换文件失败 ({}): {e}", dest.display())
+        })?;
+    }
+    Ok(())
+}
+
 /// Safely extracts `zip_path` into `install_dir`:
 /// - Preserves existing user configs (`PRESERVE_PATHS`).
 /// - Handles overwriting the currently running `mpv-helper.exe` by renaming the locked destination
-///   to `<dest>.old` before copying the replacement.
+///   to `<dest>.old` (with `.old.<pid>` fallback) before moving the replacement in place.
+/// - Defers `version.txt` until all other files succeed so partial failures never misreport version.
 /// - Cleans up `OBSOLETE_FILES` (including legacy `mpv-updater.ps1` and old C helper exes).
 pub fn extract_and_install_zip(zip_path: &Path, install_dir: &Path) -> Result<(), String> {
     let file = File::open(zip_path).map_err(|e| format!("无法打开更新压缩包：{e}"))?;
     let mut archive =
         zip::ZipArchive::new(file).map_err(|e| format!("更新压缩包格式无效或已损坏：{e}"))?;
 
+    let mut deferred_version_indices = Vec::new();
     for i in 0..archive.len() {
-        let mut entry = archive
-            .by_index(i)
-            .map_err(|e| format!("读取压缩包条目失败：{e}"))?;
-        if entry.is_dir() {
-            continue;
-        }
-        let Some((rel_path, rel_slash)) = sanitize_zip_rel_path(entry.name()) else {
-            continue;
+        let is_version = {
+            let entry = archive
+                .by_index(i)
+                .map_err(|e| format!("读取压缩包条目失败：{e}"))?;
+            !entry.is_dir()
+                && sanitize_zip_rel_path(entry.name())
+                    .is_some_and(|(_, rel)| rel.eq_ignore_ascii_case("version.txt"))
         };
-
-        let dest = install_dir.join(&rel_path);
-        if is_preserved_relative(&rel_slash) && dest.exists() {
+        if is_version {
+            deferred_version_indices.push(i);
             continue;
         }
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("创建目录失败 ({}): {e}", parent.display()))?;
-        }
-
-        // Extract into a sibling temp file first so partial writes never corrupt destination
-        let mut tmp_name = dest
-            .file_name()
-            .unwrap_or_default()
-            .to_os_string();
-        tmp_name.push(".new");
-        let tmp_path = dest.with_file_name(tmp_name);
-        {
-            let mut out = File::create(&tmp_path)
-                .map_err(|e| format!("写入文件失败 ({}): {e}", dest.display()))?;
-            io::copy(&mut entry, &mut out)
-                .map_err(|e| format!("解压文件失败 ({}): {e}", dest.display()))?;
-        }
-
-        if let Err(_first_err) = install_tmp_over_dest(&tmp_path, &dest) {
-            // If dest is locked (e.g., running mpv-helper.exe), rename dest -> dest.old first
-            let mut old_name = dest.file_name().unwrap_or_default().to_os_string();
-            old_name.push(".old");
-            let old_path = dest.with_file_name(old_name);
-            let _ = fs::remove_file(&old_path);
-            let _ = rename_replace(&dest, &old_path);
-            install_tmp_over_dest(&tmp_path, &dest).map_err(|e| {
-                let _ = fs::remove_file(&tmp_path);
-                format!("替换文件失败 ({}): {e}", dest.display())
-            })?;
-        }
+        extract_one_entry(&mut archive, i, install_dir)?;
+    }
+    for i in deferred_version_indices {
+        extract_one_entry(&mut archive, i, install_dir)?;
     }
 
     cleanup_obsolete_files(install_dir);
@@ -367,6 +420,18 @@ pub fn cleanup_obsolete_files(install_dir: &Path) {
             let _ = fs::remove_file(p);
         }
     }
+    // Also clean up any `.old.<pid>` leftovers from previous locked-exe swaps
+    if let Ok(entries) = fs::read_dir(install_dir) {
+        for ent in entries.flatten() {
+            let name = ent.file_name().to_string_lossy().to_ascii_lowercase();
+            if name.starts_with("mpv-helper.exe.old.")
+                || name.starts_with("mpv.exe.old.")
+                || name.starts_with("mpv.com.old.")
+            {
+                let _ = fs::remove_file(ent.path());
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -388,6 +453,33 @@ mod tests {
             extract_tag_from_location("https://github.com/Txyh-21/mpv/releases"),
             None
         );
+    }
+
+    #[test]
+    fn test_parse_sha256sums_bom_and_single_token_lines() {
+        let h = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let text = format!("\u{feff}SHA256SUMS\n# comment\nmalformed_single_token\n{h} *mpv-zh-CN-v1.5-win64.zip\n");
+        assert_eq!(
+            parse_sha256sums(&text, "mpv-zh-CN-v1.5-win64.zip"),
+            Some(h.to_ascii_uppercase())
+        );
+    }
+
+    #[test]
+    fn test_read_config_gbk_resilient() {
+        let dir = std::env::temp_dir().join("mpv_helper_test_gbk_cfg");
+        let _ = fs::remove_dir_all(&dir);
+        let p = config_path(&dir);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        // Raw GBK bytes in comment line + valid ASCII keys
+        let mut raw = b"# \xd6\xd0\xce\xc4\xd7\xa2\xca\xcd\r\nuse_proxy=yes\r\nproxy_url=http://127.0.0.1:7890\r\n".to_vec();
+        raw.extend_from_slice(b"check_interval_hours=48\r\n");
+        fs::write(&p, raw).unwrap();
+        let cfg = read_config(&dir);
+        assert!(cfg.use_proxy);
+        assert_eq!(cfg.proxy_url, "http://127.0.0.1:7890");
+        assert_eq!(cfg.check_interval_hours, "48");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

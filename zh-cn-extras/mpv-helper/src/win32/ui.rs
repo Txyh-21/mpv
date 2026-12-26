@@ -1,6 +1,7 @@
 //! Win11 Fluent light palette, double-buffered owner-drawn rounded buttons,
 //! Win11 checkbox, rounded progress bar, hover/press subclassing, and RAII GDI handles.
 
+use std::cell::Cell;
 use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -17,11 +18,12 @@ use windows_sys::Win32::UI::Controls::{
     DRAWITEMSTRUCT, ODS_DISABLED, ODS_FOCUS, ODS_NOFOCUSRECT, ODS_SELECTED, WM_MOUSELEAVE,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    IsWindowEnabled, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
 };
-use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
+use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetWindowTextW, WM_CAPTURECHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    GetWindowTextW, LoadCursorW, SetCursor, IDC_HAND, WM_CAPTURECHANGED, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCDESTROY, WM_SETCURSOR,
 };
 
 use super::{dpi_scale, to_wide};
@@ -49,6 +51,7 @@ pub const CLR_SEC_PRS: COLORREF = rgb(242, 242, 242);
 pub const CLR_SEC_DIS: COLORREF = rgb(245, 245, 245);
 pub const CLR_SEC_BD: COLORREF = rgb(208, 208, 208);
 pub const CLR_SEC_BD_HOV: COLORREF = rgb(180, 180, 180);
+pub const CLR_SEC_BD_PRS: COLORREF = rgb(192, 192, 192);
 pub const CLR_SEC_TEXT_DIS: COLORREF = rgb(154, 154, 154);
 
 pub const CLR_CHK_BD: COLORREF = rgb(134, 134, 134);
@@ -112,8 +115,8 @@ impl Drop for OwnedGdi {
 
 #[derive(Default)]
 pub struct CtrlState {
-    pub hover: bool,
-    pub pressed: bool,
+    pub hover: Cell<bool>,
+    pub pressed: Cell<bool>,
 }
 
 pub unsafe extern "system" fn ctrl_subclass_proc(
@@ -121,15 +124,24 @@ pub unsafe extern "system" fn ctrl_subclass_proc(
     msg: u32,
     wp: WPARAM,
     lp: LPARAM,
-    _subclass_id: usize,
+    subclass_id: usize,
     ref_data: usize,
 ) -> LRESULT {
-    let st = ref_data as *mut CtrlState;
-    if !st.is_null() {
+    if msg == WM_NCDESTROY {
+        RemoveWindowSubclass(hwnd, Some(ctrl_subclass_proc), subclass_id);
+        return DefSubclassProc(hwnd, msg, wp, lp);
+    }
+    if msg == WM_SETCURSOR && IsWindowEnabled(hwnd) != 0 {
+        SetCursor(LoadCursorW(null_mut(), IDC_HAND));
+        return 1;
+    }
+    let st_ptr = ref_data as *const CtrlState;
+    if !st_ptr.is_null() {
+        let st = &*st_ptr;
         match msg {
             WM_MOUSEMOVE => {
-                if !(*st).hover {
-                    (*st).hover = true;
+                if !st.hover.get() {
+                    st.hover.set(true);
                     let mut tme = TRACKMOUSEEVENT {
                         cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
                         dwFlags: TME_LEAVE,
@@ -141,17 +153,17 @@ pub unsafe extern "system" fn ctrl_subclass_proc(
                 }
             }
             WM_MOUSELEAVE => {
-                (*st).hover = false;
-                (*st).pressed = false;
+                st.hover.set(false);
+                st.pressed.set(false);
                 InvalidateRect(hwnd, null(), 0);
             }
             WM_LBUTTONDOWN => {
-                (*st).pressed = true;
+                st.pressed.set(true);
                 InvalidateRect(hwnd, null(), 0);
             }
             WM_LBUTTONUP | WM_CAPTURECHANGED => {
-                if (*st).pressed {
-                    (*st).pressed = false;
+                if st.pressed.get() {
+                    st.pressed.set(false);
                     InvalidateRect(hwnd, null(), 0);
                 }
             }
@@ -161,13 +173,23 @@ pub unsafe extern "system" fn ctrl_subclass_proc(
     DefSubclassProc(hwnd, msg, wp, lp)
 }
 
-pub unsafe fn attach_hover_subclass(hwnd: HWND, id: usize, st: *mut CtrlState) {
+pub unsafe fn attach_hover_subclass(hwnd: HWND, id: usize, st: *const CtrlState) {
     SetWindowSubclass(hwnd, Some(ctrl_subclass_proc), id, st as usize);
 }
 
 #[inline]
 fn mul_div(n: i32, num: i32, den: i32) -> i32 {
-    ((n as i64 * num as i64 + (den as i64 / 2)) / den as i64) as i32
+    if den == 0 {
+        return 0;
+    }
+    let prod = n as i64 * num as i64;
+    let half = (den as i64).abs() / 2;
+    let rounded = if (prod >= 0) == (den > 0) {
+        prod + half
+    } else {
+        prod - half
+    };
+    (rounded / den as i64) as i32
 }
 
 pub unsafe fn draw_rounded_button(
@@ -198,8 +220,9 @@ pub unsafe fn draw_rounded_button(
     FillRect(mem, &local, bg_brush);
 
     let disabled = (dis.itemState & ODS_DISABLED) != 0;
-    let pressed = !disabled && ((dis.itemState & ODS_SELECTED) != 0 || st.is_some_and(|s| s.pressed));
-    let hover = !disabled && !pressed && st.is_some_and(|s| s.hover);
+    let pressed =
+        !disabled && ((dis.itemState & ODS_SELECTED) != 0 || st.is_some_and(|s| s.pressed.get()));
+    let hover = !disabled && !pressed && st.is_some_and(|s| s.hover.get());
 
     let (fill, border, text_clr) = if primary {
         if disabled {
@@ -214,14 +237,14 @@ pub unsafe fn draw_rounded_button(
     } else if disabled {
         (CLR_SEC_DIS, CLR_SEC_BD, CLR_SEC_TEXT_DIS)
     } else if pressed {
-        (CLR_SEC_PRS, CLR_SEC_BD_HOV, CLR_TEXT)
+        (CLR_SEC_PRS, CLR_SEC_BD_PRS, CLR_TEXT)
     } else if hover {
         (CLR_SEC_HOV, CLR_SEC_BD_HOV, CLR_TEXT)
     } else {
         (CLR_SEC_BG, CLR_SEC_BD, CLR_TEXT)
     };
 
-    let rad = dpi_scale(10, dpi);
+    let rad = dpi_scale(12, dpi);
     let pen: HPEN = CreatePen(PS_SOLID as i32, 1, border);
     let brush: HBRUSH = CreateSolidBrush(fill);
     let old_pen = SelectObject(mem, pen as HGDIOBJ);
@@ -251,11 +274,12 @@ pub unsafe fn draw_rounded_button(
     SelectObject(mem, old_font);
 
     if (dis.itemState & ODS_FOCUS) != 0 && (dis.itemState & ODS_NOFOCUSRECT) == 0 && !disabled {
+        let inset = dpi_scale(3, dpi).max(2);
         let mut frc = RECT {
-            left: 3,
-            top: 3,
-            right: w - 3,
-            bottom: h - 3,
+            left: inset,
+            top: inset,
+            right: (w - inset).max(inset + 1),
+            bottom: (h - inset).max(inset + 1),
         };
         DrawFocusRect(mem, &mut frc);
     }
@@ -294,8 +318,8 @@ pub unsafe fn draw_win11_checkbox(
     FillRect(mem, &local, bg_brush);
 
     let disabled = (dis.itemState & ODS_DISABLED) != 0;
-    let pressed = !disabled && ((dis.itemState & ODS_SELECTED) != 0 || st.pressed);
-    let hover = !disabled && !pressed && st.hover;
+    let pressed = !disabled && ((dis.itemState & ODS_SELECTED) != 0 || st.pressed.get());
+    let hover = !disabled && !pressed && st.hover.get();
 
     let box_sz = dpi_scale(18, dpi);
     let box_x = 1;

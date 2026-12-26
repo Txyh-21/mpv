@@ -1,5 +1,8 @@
 ### 本次更新内容
-- **大规模代码审计、去重合并与死代码清理**：
-  - **C 原生助手公共化**：抽取共享 Win32 头文件 `win32_common.h`（高 DPI、圆角窗口、所有者居中、现代圆角按钮自绘、UTF-8/UTF-16 转换、系统代理检测、WinHTTP TLS 与隐藏进程调用），统一合并 `mpv-open-dialog.c`、`mpv-updater-gui.c`、`mpv-ai-sub.c` 的重复实现，并修复 4 处潜在缺陷（`mpv-ai-sub.c` 中带 `}` 的字幕轨名 JSON 截断与 GDI 背景画刷泄漏、`mpv-updater-gui.c` 临界区未释放、`zh_sub_select.lua` 补全 `pgssub`/`vobsub` 位图字幕识别）。
-  - **Lua 脚本公共化与脚本合并**：新增共享模块 `portable_config/script-modules/zh_common.lua`，将 `modernz_persist.lua` 合并进 `video_prefs.lua`（并自动在在线升级时清理旧脚本），彻底移除 `open_dialog.lua`、`updater.lua`、`mpv-updater.ps1` 中已废弃的 PowerShell/WPF/curl 回退代码，精简 `ai_sub_translate.lua`、`zh_sub_select.lua`、`select.lua` 与 `console.lua`。
-  - **核心 C 差异与构建流优化**：合并 `w32_common.c` 双重 `moving` 标志为单一原子布尔，精简 `sub_export.c`、`command.c`、`configfiles.c` 重复逻辑；CI 构建在不破坏依赖缓存的前提下跳过无用的 `libmpv` 与单元测试编译以缩短构建耗时。
+- **用 Rust 重构并统一全部 Windows 原生辅助工具为单一 `mpv-helper.exe`（仅 568 KB，零额外 DLL 依赖）**：
+  - **彻底告别 PowerShell 更新脚本**：将原 `mpv-updater-gui.c` 与 `mpv-updater.ps1` 合并进原生 Rust 更新器，支持在更新窗口内直接展示实时下载进度条、HTTP Range 断点续传、SHA-256 完整性校验、保留个人配置的 ZIP 安全解压替换（支持自替换热更新与旧文件清理）及自动重启 `mpv.exe`，不再弹出 PowerShell 窗口。
+  - **AI 字幕翻译与 OpenCC 引擎内存安全重写**：使用 `serde_json` + Rust 原生 UTF-8 + RAII 句柄全面重写字幕解析（SRT/ASS/VTT、UTF-8/UTF-16）、OpenCC 简繁最大前向匹配、OpenAI SSE 流式翻译与原生 Win11 Fluent 设置窗，消除手写 JSON 截断与 GDI/句柄泄漏风险。
+  - **统一打开文件/文件夹对话框**：将 Vista+ `IFileOpenDialog`（含兼容回退）一并整合为 `mpv-helper.exe dialog` 子命令，在线升级时自动清理旧版 `mpv-updater.ps1`、`mpv-updater-gui.exe`、`mpv-open-dialog.exe`、`mpv-ai-sub.exe`。
+- **代码审计去重、核心 C 差异精简与 CI 提速**：
+  - 抽取 Lua 公共模块 `portable_config/script-modules/zh_common.lua`，将 `modernz_persist.lua` 合并入 `video_prefs.lua`，精简 `select.lua`、`console.lua`、`zh_sub_select.lua`、`w32_common.c`、`sub_export.c`、`command.c`、`configfiles.c`。
+  - CI 构建跳过未打包的 `libmpv` 与单元测试编译，并新增 Rust `cargo` 缓存。

@@ -1,6 +1,6 @@
 --[[
 mpv 简体中文汉化版 自动更新检查脚本 (Txyh-21/mpv)
-- 启动后延迟 3 秒在后台通过原生 mpv-updater-gui.exe --check 静默检查 GitHub Releases 最新版本（默认每 24 小时最多一次）
+- 启动后延迟 3 秒在后台通过原生 mpv-helper.exe updater --check 静默检查 GitHub Releases 最新版本（默认每 24 小时最多一次）
 - 通过右键「工具 → 检查更新...」打开独立的 Windows 原生更新窗口：
   勾选/取消代理不会关闭界面，可直接点击检查更新并弹窗确认是否升级
 ]]
@@ -15,13 +15,13 @@ local common = require "zh_common"
 
 local REPO = "Txyh-21/mpv"
 local MPV_DIR = common.get_exe_dir()
-local GUI_EXE = utils.join_path(MPV_DIR, "mpv-updater-gui.exe")
+local HELPER_EXE = utils.join_path(MPV_DIR, "mpv-helper.exe")
 local CACHE_PATH = mp.command_native({"expand-path", "~~/.last_update_check"})
 
 local o = {
     auto_check = true,
     check_interval_hours = 24,
-    -- 保留以下两项供 mp.options 读取 updater.conf 时不报 unknown key 警告（实际由 mpv-updater-gui.exe 直接读取）
+    -- 保留以下两项供 mp.options 读取 updater.conf 时不报 unknown key 警告（实际由 mpv-helper.exe 直接读取）
     use_proxy = false,
     proxy_url = "",
 }
@@ -55,8 +55,8 @@ local function handle_latest_tag(latest_tag)
 end
 
 local function silent_auto_check()
-    if not common.file_exists(GUI_EXE) then
-        msg.verbose("Silent update check skipped: mpv-updater-gui.exe not found")
+    if not common.file_exists(HELPER_EXE) then
+        msg.verbose("Silent update check skipped: mpv-helper.exe not found")
         return
     end
 
@@ -66,7 +66,8 @@ local function silent_auto_check()
         capture_stdout = true,
         capture_stderr = true,
         args = {
-            GUI_EXE,
+            HELPER_EXE,
+            "updater",
             "--check",
             "--install-dir", MPV_DIR,
             "--repo", REPO,
@@ -88,13 +89,14 @@ local function silent_auto_check()
 end
 
 local function open_updater_gui()
-    if not common.file_exists(GUI_EXE) then
-        mp.osd_message("未找到更新助手 mpv-updater-gui.exe，请从 Releases 手动下载", 4)
+    if not common.file_exists(HELPER_EXE) then
+        mp.osd_message("未找到更新助手 mpv-helper.exe，请从 Releases 手动下载", 4)
         return
     end
 
     local args = {
-        GUI_EXE,
+        HELPER_EXE,
+        "updater",
         "--install-dir", MPV_DIR,
         "--repo", REPO,
         "--mpv-pid", tostring(mp.get_property_number("pid", 0)),

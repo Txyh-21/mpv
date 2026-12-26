@@ -32,7 +32,7 @@ do
     local temp_root = ((os.getenv("TEMP") or os.getenv("TMP") or "."):gsub("[/\\]+$", ""))
     PATHS = {
         exe_dir = exe_dir,
-        helper_exe = utils.join_path(exe_dir, "mpv-ai-sub.exe"),
+        helper_exe = utils.join_path(exe_dir, "mpv-helper.exe"),
         config_path = utils.join_path(exe_dir, "portable_config\\script-opts\\ai_sub.json"),
         dict_dir = utils.join_path(exe_dir, "portable_config\\ai-sub-dict"),
         cache_dir = utils.join_path(temp_root, "mpv-ai-sub-cache"),
@@ -363,6 +363,7 @@ end
 local function build_translate_args(input_sub, output_sub, video_title, extra_args)
     local args = {
         PATHS.helper_exe,
+        "ai-sub",
         "--translate",
         "--config", PATHS.config_path,
         "--input", input_sub,
@@ -712,6 +713,7 @@ open_settings = function()
 
     local args = common.append_owner_hwnd({
         PATHS.helper_exe,
+        "ai-sub",
         "--gui",
         "--config", PATHS.config_path,
         "--tracks", tracks_file,

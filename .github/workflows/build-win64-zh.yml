@@ -105,6 +105,18 @@ jobs:
         run: |
           cd artifact && wine ./mpv.com -v --no-config
 
+      - name: Restore Rust cargo cache for mpv-helper
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            zh-cn-extras/mpv-helper/target
+          key: win64-mpv-helper-rust-${{ hashFiles('zh-cn-extras/mpv-helper/Cargo.lock') }}
+          restore-keys: |
+            win64-mpv-helper-rust-
+
       - name: Bundle ModernZ (zh-CN) and thumbfast into portable_config
         run: |
           mkdir -p /tmp/mpv-extras
@@ -154,7 +166,6 @@ jobs:
             > "${CFG_DIR}/script-opts/modernz.conf"
 
           # Auto-updater, smart SC sub selector, per-video/global prefs & ModernZ persistence, open dialog, autoload playlist, AI subtitle translator
-          cp zh-cn-extras/mpv-updater.ps1 artifact/
           cp zh-cn-extras/zh_common.lua "${CFG_DIR}/script-modules/"
           cp zh-cn-extras/{updater,zh_sub_select,video_prefs,open_dialog,ai_sub_translate}.lua \
              TOOLS/lua/autoload.lua "${CFG_DIR}/scripts/"
@@ -166,17 +177,12 @@ jobs:
           cp /tmp/mpv-extras/OpenCC/data/dictionary/{STCharacters,STPhrases,TSCharacters,TSPhrases}.txt \
              "${CFG_DIR}/ai-sub-dict/"
 
-          # Native Win32 helpers (zero extra DLLs, instant startup)
-          WIN_CFLAGS=(-O2 -s -Wall -Wextra -mwindows -static-libgcc -finput-charset=UTF-8)
-          WIN_HTTP_LIBS=(-lwinhttp -lcomctl32 -lgdi32 -luser32 -lshell32 -ladvapi32)
-          "${FFBUILD_CROSS_PREFIX}gcc" "${WIN_CFLAGS[@]}" \
-            zh-cn-extras/mpv-open-dialog.c -o artifact/mpv-open-dialog.exe \
-            -lcomdlg32 -lole32 -lshell32 -luser32 -luuid
-          "${FFBUILD_CROSS_PREFIX}gcc" "${WIN_CFLAGS[@]}" \
-            zh-cn-extras/mpv-updater-gui.c -o artifact/mpv-updater-gui.exe "${WIN_HTTP_LIBS[@]}"
-          "${FFBUILD_CROSS_PREFIX}gcc" "${WIN_CFLAGS[@]}" \
-            zh-cn-extras/mpv-ai-sub.c zh-cn-extras/ai_sub_core.c -o artifact/mpv-ai-sub.exe "${WIN_HTTP_LIBS[@]}"
-          ls -lh artifact/mpv-open-dialog.exe artifact/mpv-updater-gui.exe artifact/mpv-ai-sub.exe
+          # Unified native Win32 helper in Rust (dialog, self-updater with resumable download, AI/OpenCC subtitle translator)
+          CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER="${FFBUILD_CROSS_PREFIX}gcc" \
+            cargo build --manifest-path zh-cn-extras/mpv-helper/Cargo.toml \
+            --release --locked --target "${FFBUILD_RUST_TARGET}"
+          cp "zh-cn-extras/mpv-helper/target/${FFBUILD_RUST_TARGET}/release/mpv-helper.exe" artifact/
+          ls -lh artifact/mpv-helper.exe
 
           # Strip unnecessary docs/license files from end-user package
           rm -f artifact/*.md artifact/LICENSE*

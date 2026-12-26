@@ -63,6 +63,10 @@ bool sb_append_str(StrBuf *sb, const char *s);
 bool sb_append_char(StrBuf *sb, char c);
 bool sb_append_json_escaped(StrBuf *sb, const char *s);
 
+/* Minimal JSON helpers */
+bool ai_json_parse_string(const char **pp, StrBuf *out);
+const char *ai_json_find_key(const char *json, const char *key);
+
 /* Config load / save (global persistence in portable_config/script-opts/ai_sub.json) */
 void ai_sub_config_defaults(AiSubConfig *cfg);
 bool ai_sub_config_load(const char *path, AiSubConfig *cfg);

@@ -6345,6 +6345,17 @@ static void cmd_quit(void *p)
     mp_wakeup_core(mpctx);
 }
 
+static void set_playlist_entry_and_play(struct mp_cmd_ctx *cmd,
+                                        struct playlist_entry *e, bool unpause)
+{
+    struct MPContext *mpctx = cmd->mpctx;
+    mp_set_playlist_entry(mpctx, e);
+    if (e && unpause && mpctx->opts->pause)
+        set_pause_state(mpctx, false);
+    if (cmd->on_osd & MP_ON_OSD_MSG)
+        mpctx->add_osd_seek_info |= OSD_SEEK_INFO_CURRENT_FILE;
+}
+
 static void cmd_playlist_next_prev(void *p)
 {
     struct mp_cmd_ctx *cmd = p;
@@ -6358,11 +6369,7 @@ static void cmd_playlist_next_prev(void *p)
         return;
     }
 
-    mp_set_playlist_entry(mpctx, e);
-    if (e && mpctx->opts->pause)
-        set_pause_state(mpctx, false);
-    if (cmd->on_osd & MP_ON_OSD_MSG)
-        mpctx->add_osd_seek_info |= OSD_SEEK_INFO_CURRENT_FILE;
+    set_playlist_entry_and_play(cmd, e, true);
 }
 
 static void cmd_playlist_next_prev_playlist(void *p)
@@ -6400,11 +6407,7 @@ static void cmd_playlist_next_prev_playlist(void *p)
         return;
     }
 
-    mp_set_playlist_entry(mpctx, entry);
-    if (mpctx->opts->pause)
-        set_pause_state(mpctx, false);
-    if (cmd->on_osd & MP_ON_OSD_MSG)
-        mpctx->add_osd_seek_info |= OSD_SEEK_INFO_CURRENT_FILE;
+    set_playlist_entry_and_play(cmd, entry, true);
 }
 
 static void cmd_playlist_play_index(void *p)
@@ -6423,11 +6426,7 @@ static void cmd_playlist_play_index(void *p)
         pl->current->reloading = true;
 
     struct playlist_entry *entry = playlist_entry_from_index(pl, pos);
-    mp_set_playlist_entry(mpctx, entry);
-    if (entry && !reloading && mpctx->opts->pause)
-        set_pause_state(mpctx, false);
-    if (cmd->on_osd & MP_ON_OSD_MSG)
-        mpctx->add_osd_seek_info |= OSD_SEEK_INFO_CURRENT_FILE;
+    set_playlist_entry_and_play(cmd, entry, !reloading);
 }
 
 static void cmd_sub_step_seek(void *p)

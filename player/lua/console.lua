@@ -356,6 +356,17 @@ local function calculate_max_lines()
                       - 1.5))
 end
 
+local function get_item_action_by_index(orig_idx)
+    if not selectable_item_actions or not orig_idx then
+        return nil
+    end
+    local icon = selectable_item_actions[orig_idx] or selectable_item_actions[tostring(orig_idx)]
+    if icon and icon ~= "" then
+        return icon
+    end
+    return nil
+end
+
 local function calculate_max_item_width()
     if not selectable_items or terminal_output() then
         return
@@ -369,9 +380,8 @@ local function calculate_max_item_width()
     local longest_item_width = utils.terminal_display_width(longest_item)
     for i, item in pairs(selectable_items) do
         local measured = item
-        local action_icon = selectable_item_actions and
-                            (selectable_item_actions[i] or selectable_item_actions[tostring(i)])
-        if action_icon and action_icon ~= "" then
+        local action_icon = get_item_action_by_index(i)
+        if action_icon then
             measured = item .. "     " .. action_icon
         end
         local item_width = utils.terminal_display_width(measured)
@@ -893,29 +903,20 @@ local function render_select_card(ass, osd_w, osd_h, line_height, max_lines)
         local pill_y1 = row_top + line_height - 2
         local pill_r = 8
 
-        if is_focused then
-            -- Neutral soft white-glass hover/focus pill (matches Win11 dark context menu)
+        if is_focused or is_default then
             ass:new_event()
             ass:an(7)
             ass:pos(0, 0)
-            ass:append("{\\blur0\\bord0\\4a&Hff&\\1c&H" .. highlight_ass .. "&\\1a&HE4&}")
-            ass:draw_start()
-            ass:round_rect_cw(pill_x0, pill_y0, pill_x1, pill_y1, pill_r, pill_r)
-            ass:draw_stop()
-        elseif is_default then
-            -- Subtle highlight for currently active track when hovering elsewhere
-            ass:new_event()
-            ass:an(7)
-            ass:pos(0, 0)
-            ass:append("{\\blur0\\bord0\\4a&Hff&\\1c&HFFFFFF&\\1a&HF2&}")
+            ass:append("{\\blur0\\bord0\\4a&Hff&\\1c&H" ..
+                       (is_focused and highlight_ass or "FFFFFF") ..
+                       "&\\1a&H" .. (is_focused and "E4" or "F2") .. "&}")
             ass:draw_start()
             ass:round_rect_cw(pill_x0, pill_y0, pill_x1, pill_y1, pill_r, pill_r)
             ass:draw_stop()
         end
 
-        local action_icon = selectable_item_actions and
-                            (selectable_item_actions[orig_idx] or selectable_item_actions[tostring(orig_idx)])
-        local text_clip_x1 = (action_icon and action_icon ~= "")
+        local action_icon = get_item_action_by_index(orig_idx)
+        local text_clip_x1 = action_icon
                              and (action_x0 - 6)
                              or (pill_x1 - 10)
         local row_style = "{\\r" .. font_tag .. "\\fs" .. opts.font_size ..
@@ -927,7 +928,7 @@ local function render_select_card(ass, osd_w, osd_h, line_height, max_lines)
         ass:pos(text_x - horizontal_offset, item_y)
         ass:append(row_style .. item)
 
-        if action_icon and action_icon ~= "" then
+        if action_icon then
             local btn_cx = action_x0 + action_btn_w / 2
             local action_color
             if match_idx == hovered_action_match then
@@ -1085,31 +1086,23 @@ render = function()
                          completions .. "\\N"
     end
 
-    -- Background
-    if selectable_items and
-       (not searching_history or border_style == "background-box") then
+    -- Background (only used by searching_history with background-box style)
+    if selectable_items and border_style == "background-box" then
         style = style .. "{\\bord0\\blur0\\4a&Hff&}"
-        local back_color, back_alpha = mpv_color_to_ass(mp.get_property(
-            border_style == "background-box" and "osd-back-color" or "osd-outline-color"))
-        if not searching_history then
-            back_alpha = string.format("%x", opts.background_alpha)
-        end
+        local back_color, back_alpha = mpv_color_to_ass(mp.get_property("osd-back-color"))
 
         ass:new_event()
         ass:an(alignment)
         ass:pos(x, y)
         ass:append("{\\1c&H" .. back_color .. "&\\1a&H" .. back_alpha ..
                    "&\\bord" .. opts.menu_outline_size .. "\\3c&H" ..
-                   color_option_to_ass(opts.menu_outline_color) .. "\\blur0&}")
-        if border_style == "background-box" then
-            ass:append("{\\4a&Hff&}")
-        end
+                   color_option_to_ass(opts.menu_outline_color) .. "&\\blur0\\4a&Hff&}")
         ass:draw_start()
         ass:round_rect_cw(-opts.padding,
-                          opts.padding * (alignment == 7 and -1 or 1),
+                          opts.padding,
                           max_item_width + opts.padding,
                           (1.5 + math.min(#matches, max_lines)) * line_height +
-                          opts.padding * (alignment == 7 and 1 or 2),
+                          opts.padding * 2,
                           opts.corner_radius, opts.corner_radius)
         ass:draw_stop()
     end
@@ -1117,21 +1110,15 @@ render = function()
     local items = get_matches_to_print()
     item_positions = {}
     for i, item in ipairs(items) do
-        local item_y = alignment == 7
-            and y + (1 + i) * line_height
-            or y - (1.5 + #items - i) * line_height
+        local item_y = y - (1.5 + #items - i) * line_height
 
-        if (first_match_to_print - 1 + i == focused_match or
-            matches[first_match_to_print - 1 + i] == default_item)
-           and (not searching_history or border_style == "background-box") then
+        if first_match_to_print - 1 + i == focused_match and
+           border_style == "background-box" then
             ass:new_event()
             ass:an(4)
             ass:pos(x, item_y)
-            ass:append("{\\blur0\\bord0\\4aH&ff&\\1c&H" ..
+            ass:append("{\\blur0\\bord0\\4a&Hff&\\1c&H" ..
                        color_option_to_ass(opts.focused_back_color) .. "&}")
-            if first_match_to_print - 1 + i ~= focused_match then
-                ass:append("{\\1aH&cc&}")
-            end
             ass:draw_start()
             ass:rect_cw(-opts.padding, 0, max_item_width + opts.padding, line_height)
             ass:draw_stop()
@@ -1141,29 +1128,6 @@ render = function()
         ass:an(4)
         ass:pos(x - horizontal_offset, item_y)
         ass:append(style .. item)
-
-        local match_idx = first_match_to_print - 1 + i
-        local orig_idx = matches[match_idx]
-        local action_icon = selectable_item_actions and
-                            (selectable_item_actions[orig_idx] or selectable_item_actions[tostring(orig_idx)])
-        if action_icon and action_icon ~= "" then
-            local action_color
-            if match_idx == hovered_action_match then
-                action_color = "{\\1c&HFF9900&}"
-            elseif match_idx == focused_match then
-                action_color = "{\\1c&H" .. color_option_to_ass(opts.focused_color) .. "&}"
-            else
-                action_color = "{\\1c&HCCCCCC&}"
-            end
-            ass:new_event()
-            ass:an(6)
-            ass:pos(x + max_item_width, item_y)
-            ass:append("{\\r" ..
-                       (font and "\\fn" .. font or "") ..
-                       "\\fs" .. math.floor(opts.font_size * 1.1 + 0.5) ..
-                       "\\bord0\\blur0\\4a&Hff&}" ..
-                       action_color .. ass_escape(action_icon))
-        end
 
         item_positions[#item_positions + 1] =
             { item_y - line_height / 2, item_y + line_height / 2 }
@@ -1175,7 +1139,7 @@ render = function()
         ass:an(alignment + 2)
         ass:pos(x + max_item_width, y)
         ass:append(style)
-        if not searching_history or border_style == "background-box" then
+        if border_style == "background-box" then
             ass:append("{\\bord0\\4a&Hff&\\blur0}")
         end
         ass:append(focused_match .. "/" .. #matches)
@@ -1189,10 +1153,8 @@ render = function()
         end
 
         local max_height = max_lines * line_height
-        local bar_y = alignment == 7
-                      and y + 1.5 * line_height + start_percentage * max_height
-                      or y - 1.5 * line_height - max_height * (1 - end_percentage)
-       local height = max_height * (end_percentage - start_percentage)
+        local bar_y = y - 1.5 * line_height - max_height * (1 - end_percentage)
+        local height = max_height * (end_percentage - start_percentage)
 
         ass:new_event()
         ass:an(alignment)
@@ -2154,6 +2116,8 @@ set_active = function (active)
         -- these tables may be extremely large, reset them for garbage collection
         selectable_items = nil
         selectable_items_lower = nil
+        selectable_item_actions = nil
+        hovered_action_match = nil
         matches = {}
         matches_query = { needle = "" }
         item_positions = {}

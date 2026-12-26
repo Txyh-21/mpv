@@ -23,52 +23,13 @@
  *       -lwinhttp -lcomctl32 -lgdi32 -luser32 -lshell32 -ladvapi32
  */
 
-#ifndef UNICODE
-#define UNICODE
-#endif
-#ifndef _UNICODE
-#define _UNICODE
-#endif
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef _WIN32_WINNT
-#define _WIN32_WINNT 0x0601
-#endif
-#ifndef _WIN32_IE
-#define _WIN32_IE 0x0600
-#endif
-
-#include <windows.h>
-#include <windowsx.h>
+#define MPV_WIN32_COMMON_UI
+#define MPV_WIN32_COMMON_NET
+#include "win32_common.h"
 #include <shellapi.h>
-#include <winhttp.h>
-#include <commctrl.h>
-#include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
 #include <time.h>
-#include <wchar.h>
-
-#ifndef WM_DPICHANGED
-#define WM_DPICHANGED 0x02E0
-#endif
-#ifndef WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2
-#define WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 0x00000800
-#endif
-#ifndef WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3
-#define WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3 0x00002000
-#endif
-#ifndef DWMWA_WINDOW_CORNER_PREFERENCE
-#define DWMWA_WINDOW_CORNER_PREFERENCE 33
-#endif
-#ifndef DWMWCP_ROUND
-#define DWMWCP_ROUND 2
-#endif
 
 #define DEFAULT_REPO L"Txyh-21/mpv"
-#define DEFAULT_INTERVAL_HOURS 24
 
 #define IDC_LBL_VER   1001
 #define IDC_CHK_PROXY 1002
@@ -76,26 +37,6 @@
 #define IDC_BTN_CLOSE IDCANCEL
 
 #define WM_APP_CHECK_DONE (WM_APP + 1)
-
-/* Colors matching Windows 11 Fluent light palette */
-#define CLR_BG            RGB(243, 243, 243)
-#define CLR_TEXT          RGB(31, 31, 31)
-#define CLR_TEXT_MUTED    RGB(102, 102, 102)
-#define CLR_PRIMARY       RGB(0, 103, 192)
-#define CLR_PRIMARY_HOV   RGB(25, 117, 197)
-#define CLR_PRIMARY_PRS   RGB(0, 90, 158)
-#define CLR_PRIMARY_DIS   RGB(204, 204, 204)
-#define CLR_SEC_BG        RGB(255, 255, 255)
-#define CLR_SEC_HOV       RGB(249, 249, 249)
-#define CLR_SEC_PRS       RGB(237, 237, 237)
-#define CLR_SEC_DIS       RGB(245, 245, 245)
-#define CLR_SEC_BD        RGB(214, 214, 214)
-#define CLR_SEC_BD_HOV    RGB(191, 191, 191)
-#define CLR_SEC_BD_PRS    RGB(176, 176, 176)
-#define CLR_SEC_TEXT_DIS  RGB(158, 158, 158)
-#define CLR_CHK_BD        RGB(134, 134, 134)
-#define CLR_CHK_BD_HOV    RGB(92, 92, 92)
-#define CLR_CHK_BD_DIS    RGB(189, 189, 189)
 
 typedef struct {
     char auto_check[32];
@@ -123,23 +64,9 @@ typedef struct {
     HWND hwnd;
     BOOL cancelled;
     WCHAR repo[256];
-    WCHAR install_dir[MAX_PATH * 2];
     BOOL use_proxy;
     WCHAR proxy_url[512];
 } CheckJob;
-
-typedef struct {
-    BOOL hover;
-    BOOL pressed;
-} CtrlState;
-
-/* Dynamic API pointers for cross-Windows compatibility */
-typedef BOOL (WINAPI *PFN_SetProcessDpiAwarenessContext)(HANDLE);
-typedef BOOL (WINAPI *PFN_SetProcessDPIAware)(void);
-typedef UINT (WINAPI *PFN_GetDpiForWindow)(HWND);
-typedef HRESULT (WINAPI *PFN_DwmSetWindowAttribute)(HWND, DWORD, LPCVOID, DWORD);
-
-static PFN_GetDpiForWindow g_pfnGetDpiForWindow = NULL;
 
 /* App state */
 static WCHAR g_install_dir[MAX_PATH * 2];
@@ -154,9 +81,9 @@ static HWND g_chk_proxy = NULL;
 static HWND g_btn_check = NULL;
 static HWND g_btn_close = NULL;
 
-static CtrlState g_chk_state = { FALSE, FALSE };
-static CtrlState g_btn_check_state = { FALSE, FALSE };
-static CtrlState g_btn_close_state = { FALSE, FALSE };
+static Win32CtrlState g_chk_state = { FALSE, FALSE };
+static Win32CtrlState g_btn_check_state = { FALSE, FALSE };
+static Win32CtrlState g_btn_close_state = { FALSE, FALSE };
 
 static HBRUSH g_bg_brush = NULL;
 static HFONT g_font_ui = NULL;
@@ -167,120 +94,17 @@ static CRITICAL_SECTION g_job_cs;
 static CheckJob *g_active_job = NULL;
 static WCHAR g_ver_text[320];
 
-/* ---------- DPI helpers ---------- */
-
 static int dpi_scale(int px) {
-    return MulDiv(px, (int)g_dpi, 96);
+    return win32_dpi_scale(px, g_dpi);
 }
 
-static void enable_high_dpi(void) {
-    HMODULE user32 = GetModuleHandleW(L"user32.dll");
-    if (!user32)
-        return;
-
-    g_pfnGetDpiForWindow = (PFN_GetDpiForWindow)(void *)GetProcAddress(user32, "GetDpiForWindow");
-
-    PFN_SetProcessDpiAwarenessContext pfnCtx =
-        (PFN_SetProcessDpiAwarenessContext)(void *)GetProcAddress(user32, "SetProcessDpiAwarenessContext");
-    if (pfnCtx && pfnCtx((HANDLE)(intptr_t)-4)) /* DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 */
-        return;
-
-    PFN_SetProcessDPIAware pfnAware =
-        (PFN_SetProcessDPIAware)(void *)GetProcAddress(user32, "SetProcessDPIAware");
-    if (pfnAware)
-        pfnAware();
-}
-
-static UINT query_window_dpi(HWND hwnd) {
-    if (g_pfnGetDpiForWindow && hwnd) {
-        UINT d = g_pfnGetDpiForWindow(hwnd);
-        if (d > 0)
-            return d;
-    }
-    HDC hdc = GetDC(hwnd);
-    if (hdc) {
-        int d = GetDeviceCaps(hdc, LOGPIXELSY);
-        ReleaseDC(hwnd, hdc);
-        if (d > 0)
-            return (UINT)d;
-    }
-    return 96;
-}
-
-static void enable_rounded_corners(HWND hwnd) {
-    HMODULE dwmapi = LoadLibraryW(L"dwmapi.dll");
-    if (!dwmapi)
-        return;
-    PFN_DwmSetWindowAttribute pfn =
-        (PFN_DwmSetWindowAttribute)(void *)GetProcAddress(dwmapi, "DwmSetWindowAttribute");
-    if (pfn) {
-        DWORD pref = DWMWCP_ROUND;
-        pfn(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &pref, sizeof(pref));
-    }
-    FreeLibrary(dwmapi);
-}
-
-/* ---------- String & encoding helpers ---------- */
-
-static void trim_ascii(char *s) {
-    size_t len = strlen(s);
-    while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t' || s[len - 1] == '\r' || s[len - 1] == '\n'))
-        s[--len] = '\0';
-    size_t start = 0;
-    while (s[start] == ' ' || s[start] == '\t' || s[start] == '\r' || s[start] == '\n')
-        start++;
-    if (start > 0)
-        memmove(s, s + start, len - start + 1);
-}
-
-static void trim_wide(WCHAR *s) {
-    size_t len = wcslen(s);
-    while (len > 0 && (s[len - 1] == L' ' || s[len - 1] == L'\t' || s[len - 1] == L'\r' || s[len - 1] == L'\n'))
-        s[--len] = L'\0';
-    size_t start = 0;
-    while (s[start] == L' ' || s[start] == L'\t' || s[start] == L'\r' || s[start] == L'\n')
-        start++;
-    if (start > 0)
-        memmove(s, s + start, (len - start + 1) * sizeof(WCHAR));
-}
-
-static void strip_trailing_slashes(WCHAR *s) {
-    size_t len = wcslen(s);
-    while (len > 0 && (s[len - 1] == L'\\' || s[len - 1] == L'/')) {
-        /* Keep drive root like "C:\" */
-        if (len == 3 && s[1] == L':')
-            break;
-        s[--len] = L'\0';
-    }
-}
-
-static BOOL utf8_to_wide(const char *src, WCHAR *dst, size_t dst_count) {
-    if (!dst || dst_count == 0)
-        return FALSE;
-    dst[0] = L'\0';
-    if (!src || !src[0])
-        return TRUE;
-    int n = MultiByteToWideChar(CP_UTF8, 0, src, -1, dst, (int)dst_count);
-    if (n <= 0) {
-        dst[0] = L'\0';
-        return FALSE;
-    }
-    return TRUE;
-}
-
-static BOOL wide_to_utf8(const WCHAR *src, char *dst, size_t dst_size) {
-    if (!dst || dst_size == 0)
-        return FALSE;
-    dst[0] = '\0';
-    if (!src || !src[0])
-        return TRUE;
-    int n = WideCharToMultiByte(CP_UTF8, 0, src, -1, dst, (int)dst_size, NULL, NULL);
-    if (n <= 0) {
-        dst[0] = '\0';
-        return FALSE;
-    }
-    return TRUE;
-}
+#define trim_ascii win32_trim_utf8
+#define trim_wide win32_trim_wide
+#define strip_trailing_slashes win32_strip_trailing_slashes_w
+#define utf8_to_wide win32_utf8_to_wide_buf
+#define wide_to_utf8 win32_wide_to_utf8_buf
+#define starts_with_icase win32_starts_with_icase_w
+#define ensure_parent_dirs win32_ensure_parent_dirs
 
 static BOOL is_truthy(const char *val) {
     return (_stricmp(val, "yes") == 0 || _stricmp(val, "true") == 0 || strcmp(val, "1") == 0);
@@ -319,11 +143,6 @@ static void url_decode_wide(const WCHAR *src, WCHAR *dst, size_t dst_count) {
     utf8_to_wide(utf8, dst, dst_count);
 }
 
-static BOOL starts_with_icase(const WCHAR *s, const WCHAR *prefix) {
-    size_t plen = wcslen(prefix);
-    return _wcsnicmp(s, prefix, plen) == 0;
-}
-
 /* ---------- Path & file helpers ---------- */
 
 static void get_exe_dir(WCHAR *out, size_t out_count) {
@@ -351,31 +170,6 @@ static void build_path(const WCHAR *base, const WCHAR *rel, WCHAR *out, size_t o
     out[out_count - 1] = L'\0';
 }
 
-static void ensure_parent_dirs(const WCHAR *file_path) {
-    WCHAR buf[MAX_PATH * 2];
-    wcsncpy(buf, file_path, (sizeof(buf) / sizeof(buf[0])) - 1);
-    buf[(sizeof(buf) / sizeof(buf[0])) - 1] = L'\0';
-
-    WCHAR *last = wcsrchr(buf, L'\\');
-    if (!last)
-        return;
-    *last = L'\0';
-
-    for (WCHAR *p = buf; *p; p++) {
-        if (*p == L'\\' || *p == L'/') {
-            if (p > buf && *(p - 1) == L':')
-                continue;
-            WCHAR ch = *p;
-            *p = L'\0';
-            if (buf[0])
-                CreateDirectoryW(buf, NULL);
-            *p = ch;
-        }
-    }
-    if (buf[0])
-        CreateDirectoryW(buf, NULL);
-}
-
 static void read_config(const WCHAR *install_dir, UpdaterConfig *cfg) {
     memset(cfg, 0, sizeof(*cfg));
     strcpy(cfg->auto_check, "yes");
@@ -386,31 +180,12 @@ static void read_config(const WCHAR *install_dir, UpdaterConfig *cfg) {
     WCHAR path[MAX_PATH * 2];
     build_path(install_dir, L"portable_config\\script-opts\\updater.conf", path, sizeof(path) / sizeof(path[0]));
 
-    HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                           NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (h == INVALID_HANDLE_VALUE)
-        return;
-
-    DWORD fsize = GetFileSize(h, NULL);
-    if (fsize == INVALID_FILE_SIZE || fsize == 0 || fsize > 1024 * 1024) {
-        CloseHandle(h);
-        return;
-    }
-
-    char *buf = (char *)malloc(fsize + 1);
-    if (!buf) {
-        CloseHandle(h);
-        return;
-    }
-
-    DWORD read_bytes = 0;
-    if (!ReadFile(h, buf, fsize, &read_bytes, NULL)) {
+    size_t read_bytes = 0;
+    char *buf = win32_read_file_wide(path, &read_bytes);
+    if (!buf || read_bytes == 0 || read_bytes > 1024 * 1024) {
         free(buf);
-        CloseHandle(h);
         return;
     }
-    CloseHandle(h);
-    buf[read_bytes] = '\0';
 
     char *p = buf;
     /* Skip UTF-8 BOM if present */
@@ -537,94 +312,6 @@ static void write_last_check_timestamp(const WCHAR *install_dir) {
     CloseHandle(h);
 }
 
-/* ---------- Proxy detection ---------- */
-
-static BOOL read_windows_system_proxy(WCHAR *out, size_t out_count) {
-    out[0] = L'\0';
-    HKEY hKey = NULL;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER,
-                      L"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings",
-                      0, KEY_READ, &hKey) != ERROR_SUCCESS) {
-        return FALSE;
-    }
-
-    DWORD enable = 0;
-    DWORD sz = sizeof(enable);
-    DWORD type = 0;
-    if (RegQueryValueExW(hKey, L"ProxyEnable", NULL, &type, (LPBYTE)&enable, &sz) != ERROR_SUCCESS ||
-        type != REG_DWORD || enable == 0) {
-        RegCloseKey(hKey);
-        return FALSE;
-    }
-
-    WCHAR server[1024];
-    sz = sizeof(server) - sizeof(WCHAR);
-    type = 0;
-    LONG rc = RegQueryValueExW(hKey, L"ProxyServer", NULL, &type, (LPBYTE)server, &sz);
-    RegCloseKey(hKey);
-    if (rc != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ))
-        return FALSE;
-
-    server[sz / sizeof(WCHAR)] = L'\0';
-    trim_wide(server);
-    if (server[0] == L'\0')
-        return FALSE;
-
-    /* Support "https=host:port;http=host:port;socks=host:port" or plain "host:port" */
-    WCHAR chosen[512];
-    chosen[0] = L'\0';
-    BOOL is_socks = FALSE;
-    const WCHAR *found = wcsstr(server, L"https=");
-    if (found) {
-        found += 6;
-    } else {
-        found = wcsstr(server, L"http=");
-        if (found) {
-            found += 5;
-        } else {
-            found = wcsstr(server, L"socks=");
-            if (found) {
-                found += 6;
-                is_socks = TRUE;
-            }
-        }
-    }
-    if (found) {
-        size_t i = 0;
-        while (found[i] && found[i] != L';' && i + 1 < (sizeof(chosen) / sizeof(chosen[0]))) {
-            chosen[i] = found[i];
-            i++;
-        }
-        chosen[i] = L'\0';
-    } else {
-        wcsncpy(chosen, server, (sizeof(chosen) / sizeof(chosen[0])) - 1);
-        chosen[(sizeof(chosen) / sizeof(chosen[0])) - 1] = L'\0';
-    }
-    trim_wide(chosen);
-    if (chosen[0] == L'\0')
-        return FALSE;
-
-    if (is_socks && !starts_with_icase(chosen, L"socks")) {
-        _snwprintf(out, out_count, L"socks5://%s", chosen);
-        out[out_count - 1] = L'\0';
-    } else {
-        wcsncpy(out, chosen, out_count - 1);
-        out[out_count - 1] = L'\0';
-    }
-    return TRUE;
-}
-
-static void strip_proxy_scheme_for_winhttp(const WCHAR *src, WCHAR *dst, size_t dst_count) {
-    const WCHAR *p = src;
-    if (starts_with_icase(p, L"https://"))
-        p += 8;
-    else if (starts_with_icase(p, L"http://"))
-        p += 7;
-    wcsncpy(dst, p, dst_count - 1);
-    dst[dst_count - 1] = L'\0';
-    strip_trailing_slashes(dst);
-}
-
 /* ---------- Release tag extraction ---------- */
 
 static BOOL extract_tag_from_location(const WCHAR *location, WCHAR *tag_out, size_t tag_count) {
@@ -650,6 +337,17 @@ static BOOL extract_tag_from_location(const WCHAR *location, WCHAR *tag_out, siz
     return tag_out[0] != L'\0';
 }
 
+static void set_http_status_error(CheckResult *res, DWORD code, BOOL rate_limited) {
+    res->http_code = code;
+    res->status = rate_limited ? CHECK_RATELIMIT : CHECK_ERROR;
+    _snwprintf(res->error_msg, sizeof(res->error_msg) / sizeof(res->error_msg[0]),
+               rate_limited
+                   ? L"请求频率超限（HTTP %lu），请稍后重试或切换代理节点。"
+                   : L"获取最新版本信息失败（HTTP %lu），请检查网络或代理设置。",
+               (unsigned long)code);
+    res->error_msg[(sizeof(res->error_msg) / sizeof(res->error_msg[0])) - 1] = L'\0';
+}
+
 /* ---------- SOCKS fallback via curl.exe (no PowerShell) ---------- */
 
 static void check_via_curl_socks(const WCHAR *repo, const WCHAR *proxy_url, CheckResult *res) {
@@ -661,59 +359,18 @@ static void check_via_curl_socks(const WCHAR *repo, const WCHAR *proxy_url, Chec
                proxy_url, repo);
     cmd[(sizeof(cmd) / sizeof(cmd[0])) - 1] = L'\0';
 
-    SECURITY_ATTRIBUTES sa;
-    sa.nLength = sizeof(sa);
-    sa.lpSecurityDescriptor = NULL;
-    sa.bInheritHandle = TRUE;
-
-    HANDLE hRead = NULL, hWrite = NULL;
-    if (!CreatePipe(&hRead, &hWrite, &sa, 0)) {
-        res->status = CHECK_ERROR;
-        wcsncpy(res->error_msg, L"无法创建网络检查管道。", (sizeof(res->error_msg) / sizeof(res->error_msg[0])) - 1);
-        return;
-    }
-    SetHandleInformation(hRead, HANDLE_FLAG_INHERIT, 0);
-
-    STARTUPINFOW si;
-    memset(&si, 0, sizeof(si));
-    si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
-    si.wShowWindow = SW_HIDE;
-    si.hStdOutput = hWrite;
-    si.hStdError = NULL;
-    si.hStdInput = NULL;
-
-    PROCESS_INFORMATION pi;
-    memset(&pi, 0, sizeof(pi));
-
-    if (!CreateProcessW(NULL, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
-        CloseHandle(hRead);
-        CloseHandle(hWrite);
+    char *out_buf = NULL;
+    size_t total = 0;
+    DWORD exit_code = 1;
+    if (!win32_run_hidden_cmd_capture(cmd, 15000, FALSE, &out_buf, &total, &exit_code)) {
         res->status = CHECK_ERROR;
         wcsncpy(res->error_msg, L"无法启动 curl.exe 使用 SOCKS 代理检查更新。",
                 (sizeof(res->error_msg) / sizeof(res->error_msg[0])) - 1);
         return;
     }
-    CloseHandle(hWrite);
-
-    char out_buf[4096];
-    size_t total = 0;
-    while (total + 1 < sizeof(out_buf)) {
-        DWORD got = 0;
-        if (!ReadFile(hRead, out_buf + total, (DWORD)(sizeof(out_buf) - 1 - total), &got, NULL) || got == 0)
-            break;
-        total += got;
-    }
-    out_buf[total] = '\0';
-    CloseHandle(hRead);
-
-    WaitForSingleObject(pi.hProcess, 15000);
-    DWORD exit_code = 1;
-    GetExitCodeProcess(pi.hProcess, &exit_code);
-    CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
 
     if (exit_code != 0 || total == 0) {
+        free(out_buf);
         res->status = CHECK_ERROR;
         wcsncpy(res->error_msg, L"无法连接到 GitHub，请检查网络或代理设置后重试。",
                 (sizeof(res->error_msg) / sizeof(res->error_msg[0])) - 1);
@@ -722,6 +379,7 @@ static void check_via_curl_socks(const WCHAR *repo, const WCHAR *proxy_url, Chec
 
     char *nl = strpbrk(out_buf, "\r\n");
     if (!nl) {
+        free(out_buf);
         res->status = CHECK_ERROR;
         wcsncpy(res->error_msg, L"获取最新版本信息失败，请稍后重试。",
                 (sizeof(res->error_msg) / sizeof(res->error_msg[0])) - 1);
@@ -729,12 +387,9 @@ static void check_via_curl_socks(const WCHAR *repo, const WCHAR *proxy_url, Chec
     }
     *nl = '\0';
     DWORD code = (DWORD)strtoul(out_buf, NULL, 10);
-    res->http_code = code;
-
     if (code == 403 || code == 429) {
-        res->status = CHECK_RATELIMIT;
-        _snwprintf(res->error_msg, sizeof(res->error_msg) / sizeof(res->error_msg[0]),
-                   L"请求频率超限（HTTP %lu），请稍后重试或切换代理节点。", (unsigned long)code);
+        free(out_buf);
+        set_http_status_error(res, code, TRUE);
         return;
     }
 
@@ -745,12 +400,13 @@ static void check_via_curl_socks(const WCHAR *repo, const WCHAR *proxy_url, Chec
 
     WCHAR loc_w[1024];
     utf8_to_wide(redir, loc_w, sizeof(loc_w) / sizeof(loc_w[0]));
+    free(out_buf);
+
     if (extract_tag_from_location(loc_w, res->latest_tag, sizeof(res->latest_tag) / sizeof(res->latest_tag[0]))) {
+        res->http_code = code;
         res->status = CHECK_OK;
     } else {
-        res->status = CHECK_ERROR;
-        _snwprintf(res->error_msg, sizeof(res->error_msg) / sizeof(res->error_msg[0]),
-                   L"获取最新版本信息失败（HTTP %lu），请检查网络或代理设置。", (unsigned long)code);
+        set_http_status_error(res, code, FALSE);
     }
 }
 
@@ -776,17 +432,17 @@ static void perform_check(const WCHAR *repo, BOOL use_proxy, const WCHAR *custom
             wcsncpy(raw_proxy, custom_proxy, (sizeof(raw_proxy) / sizeof(raw_proxy[0])) - 1);
             trim_wide(raw_proxy);
         } else {
-            read_windows_system_proxy(raw_proxy, sizeof(raw_proxy) / sizeof(raw_proxy[0]));
+            win32_read_system_proxy(raw_proxy, sizeof(raw_proxy) / sizeof(raw_proxy[0]));
         }
 
         if (raw_proxy[0]) {
             /* WinHTTP does not natively speak SOCKS4/5; delegate to curl.exe without PowerShell. */
-            if (starts_with_icase(raw_proxy, L"socks")) {
+            if (win32_is_socks_proxy_w(raw_proxy)) {
                 check_via_curl_socks(repo, raw_proxy, res);
                 return;
             }
-            strip_proxy_scheme_for_winhttp(raw_proxy, winhttp_proxy,
-                                           sizeof(winhttp_proxy) / sizeof(winhttp_proxy[0]));
+            win32_strip_proxy_scheme_for_winhttp(raw_proxy, winhttp_proxy,
+                                                 sizeof(winhttp_proxy) / sizeof(winhttp_proxy[0]));
             if (winhttp_proxy[0]) {
                 access_type = WINHTTP_ACCESS_TYPE_NAMED_PROXY;
                 proxy_name = winhttp_proxy;
@@ -807,13 +463,7 @@ static void perform_check(const WCHAR *repo, BOOL use_proxy, const WCHAR *custom
 
     /* Fast timeouts so broken networks/proxies fail promptly */
     WinHttpSetTimeouts(hSession, 5000, 6000, 6000, 8000);
-
-    /* Ensure TLS 1.2+ on older Windows (7/8/early 10) while keeping TLS 1.3 on Win11 */
-    DWORD protos_12_13 = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
-    if (!WinHttpSetOption(hSession, WINHTTP_OPTION_SECURE_PROTOCOLS, &protos_12_13, sizeof(protos_12_13))) {
-        DWORD protos_12 = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
-        WinHttpSetOption(hSession, WINHTTP_OPTION_SECURE_PROTOCOLS, &protos_12, sizeof(protos_12));
-    }
+    win32_set_winhttp_tls(hSession);
 
     HINTERNET hConnect = WinHttpConnect(hSession, L"github.com", INTERNET_DEFAULT_HTTPS_PORT, 0);
     if (!hConnect) {
@@ -858,13 +508,11 @@ static void perform_check(const WCHAR *repo, BOOL use_proxy, const WCHAR *custom
         WinHttpCloseHandle(hRequest);
         WinHttpCloseHandle(hConnect);
         WinHttpCloseHandle(hSession);
-        if (err == ERROR_WINHTTP_TIMEOUT) {
-            wcsncpy(res->error_msg, L"连接 GitHub 超时，请检查网络或切换「启用更新代理」后重试。",
-                    (sizeof(res->error_msg) / sizeof(res->error_msg[0])) - 1);
-        } else {
-            wcsncpy(res->error_msg, L"无法连接到 GitHub，请检查网络或切换「启用更新代理」后重试。",
-                    (sizeof(res->error_msg) / sizeof(res->error_msg[0])) - 1);
-        }
+        wcsncpy(res->error_msg,
+                err == ERROR_WINHTTP_TIMEOUT
+                    ? L"连接 GitHub 超时，请检查网络或切换「启用更新代理」后重试。"
+                    : L"无法连接到 GitHub，请检查网络或切换「启用更新代理」后重试。",
+                (sizeof(res->error_msg) / sizeof(res->error_msg[0])) - 1);
         return;
     }
 
@@ -879,10 +527,7 @@ static void perform_check(const WCHAR *repo, BOOL use_proxy, const WCHAR *custom
     res->http_code = status_code;
 
     if (status_code == 403 || status_code == 429) {
-        res->status = CHECK_RATELIMIT;
-        _snwprintf(res->error_msg, sizeof(res->error_msg) / sizeof(res->error_msg[0]),
-                   L"请求频率超限（HTTP %lu），请稍后重试或切换代理节点。",
-                   (unsigned long)status_code);
+        set_http_status_error(res, status_code, TRUE);
         WinHttpCloseHandle(hRequest);
         WinHttpCloseHandle(hConnect);
         WinHttpCloseHandle(hSession);
@@ -922,10 +567,7 @@ static void perform_check(const WCHAR *repo, BOOL use_proxy, const WCHAR *custom
     if (got_tag) {
         res->status = CHECK_OK;
     } else {
-        res->status = CHECK_ERROR;
-        _snwprintf(res->error_msg, sizeof(res->error_msg) / sizeof(res->error_msg[0]),
-                   L"获取最新版本信息失败（HTTP %lu），请检查网络或代理设置。",
-                   (unsigned long)status_code);
+        set_http_status_error(res, status_code, FALSE);
     }
 }
 
@@ -1024,94 +666,7 @@ static BOOL launch_ps_updater(HWND hwnd, BOOL use_proxy, const WCHAR *custom_pro
 
 /* ---------- Custom owner-drawn Win11 Fluent controls ---------- */
 
-static void draw_rounded_button(const DRAWITEMSTRUCT *dis, BOOL primary, const CtrlState *st) {
-    RECT rc = dis->rcItem;
-    int w = rc.right - rc.left;
-    int h = rc.bottom - rc.top;
-    if (w <= 0 || h <= 0)
-        return;
-
-    HDC mem = CreateCompatibleDC(dis->hDC);
-    HBITMAP bmp = CreateCompatibleBitmap(dis->hDC, w, h);
-    HBITMAP old_bmp = (HBITMAP)SelectObject(mem, bmp);
-
-    RECT local = { 0, 0, w, h };
-    FillRect(mem, &local, g_bg_brush);
-
-    BOOL disabled = (dis->itemState & ODS_DISABLED) != 0;
-    BOOL pressed = !disabled && ((dis->itemState & ODS_SELECTED) != 0 || st->pressed);
-    BOOL hover = !disabled && !pressed && st->hover;
-
-    COLORREF fill, border, text_clr;
-    if (primary) {
-        if (disabled) {
-            fill = border = CLR_PRIMARY_DIS;
-            text_clr = CLR_TEXT_MUTED;
-        } else if (pressed) {
-            fill = border = CLR_PRIMARY_PRS;
-            text_clr = RGB(255, 255, 255);
-        } else if (hover) {
-            fill = border = CLR_PRIMARY_HOV;
-            text_clr = RGB(255, 255, 255);
-        } else {
-            fill = border = CLR_PRIMARY;
-            text_clr = RGB(255, 255, 255);
-        }
-    } else {
-        if (disabled) {
-            fill = CLR_SEC_DIS;
-            border = CLR_SEC_BD;
-            text_clr = CLR_SEC_TEXT_DIS;
-        } else if (pressed) {
-            fill = CLR_SEC_PRS;
-            border = CLR_SEC_BD_PRS;
-            text_clr = CLR_TEXT;
-        } else if (hover) {
-            fill = CLR_SEC_HOV;
-            border = CLR_SEC_BD_HOV;
-            text_clr = CLR_TEXT;
-        } else {
-            fill = CLR_SEC_BG;
-            border = CLR_SEC_BD;
-            text_clr = CLR_TEXT;
-        }
-    }
-
-    int rad_diam = dpi_scale(12); /* radius = 6px at 96 DPI */
-    HPEN pen = CreatePen(PS_SOLID, 1, border);
-    HBRUSH brush = CreateSolidBrush(fill);
-    HPEN old_pen = (HPEN)SelectObject(mem, pen);
-    HBRUSH old_brush = (HBRUSH)SelectObject(mem, brush);
-
-    RoundRect(mem, 0, 0, w, h, rad_diam, rad_diam);
-
-    SelectObject(mem, old_pen);
-    SelectObject(mem, old_brush);
-    DeleteObject(pen);
-    DeleteObject(brush);
-
-    WCHAR text[128];
-    GetWindowTextW(dis->hwndItem, text, (int)(sizeof(text) / sizeof(text[0])));
-
-    HFONT old_font = (HFONT)SelectObject(mem, g_font_ui);
-    SetBkMode(mem, TRANSPARENT);
-    SetTextColor(mem, text_clr);
-    DrawTextW(mem, text, -1, &local, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-    SelectObject(mem, old_font);
-
-    if ((dis->itemState & ODS_FOCUS) && !(dis->itemState & ODS_NOFOCUSRECT) && !disabled) {
-        int pad = dpi_scale(3);
-        RECT frc = { pad, pad, w - pad, h - pad };
-        DrawFocusRect(mem, &frc);
-    }
-
-    BitBlt(dis->hDC, rc.left, rc.top, w, h, mem, 0, 0, SRCCOPY);
-    SelectObject(mem, old_bmp);
-    DeleteObject(bmp);
-    DeleteDC(mem);
-}
-
-static void draw_win11_checkbox(const DRAWITEMSTRUCT *dis, BOOL checked, const CtrlState *st) {
+static void draw_win11_checkbox(const DRAWITEMSTRUCT *dis, BOOL checked, const Win32CtrlState *st) {
     RECT rc = dis->rcItem;
     int w = rc.right - rc.left;
     int h = rc.bottom - rc.top;
@@ -1203,55 +758,6 @@ static void draw_win11_checkbox(const DRAWITEMSTRUCT *dis, BOOL checked, const C
     DeleteDC(mem);
 }
 
-static LRESULT CALLBACK ctrl_subclass_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
-                                             UINT_PTR uid, DWORD_PTR ref_data) {
-    CtrlState *st = (CtrlState *)ref_data;
-    switch (msg) {
-    case WM_MOUSEMOVE:
-        if (st && !st->hover) {
-            st->hover = TRUE;
-            TRACKMOUSEEVENT tme;
-            tme.cbSize = sizeof(tme);
-            tme.dwFlags = TME_LEAVE;
-            tme.hwndTrack = hwnd;
-            tme.dwHoverTime = 0;
-            TrackMouseEvent(&tme);
-            InvalidateRect(hwnd, NULL, FALSE);
-        }
-        break;
-    case WM_MOUSELEAVE:
-        if (st) {
-            st->hover = FALSE;
-            st->pressed = FALSE;
-            InvalidateRect(hwnd, NULL, FALSE);
-        }
-        break;
-    case WM_LBUTTONDOWN:
-        if (st) {
-            st->pressed = TRUE;
-            InvalidateRect(hwnd, NULL, FALSE);
-        }
-        break;
-    case WM_LBUTTONUP:
-    case WM_CAPTURECHANGED:
-        if (st && st->pressed) {
-            st->pressed = FALSE;
-            InvalidateRect(hwnd, NULL, FALSE);
-        }
-        break;
-    case WM_SETCURSOR:
-        if (IsWindowEnabled(hwnd)) {
-            SetCursor(LoadCursorW(NULL, IDC_HAND));
-            return TRUE;
-        }
-        break;
-    case WM_NCDESTROY:
-        RemoveWindowSubclass(hwnd, ctrl_subclass_proc, uid);
-        break;
-    }
-    return DefSubclassProc(hwnd, msg, wp, lp);
-}
-
 /* ---------- Layout & fonts ---------- */
 
 static void rebuild_fonts(void) {
@@ -1263,18 +769,8 @@ static void rebuild_fonts(void) {
         DeleteObject(g_font_ver);
         g_font_ver = NULL;
     }
-    /* Match WPF 13px / 13.5px at 96 DPI with ClearType rendering */
-    int h_ui = -MulDiv(13, (int)g_dpi, 96);
-    int h_ver = -MulDiv(14, (int)g_dpi, 96);
-
-    g_font_ui = CreateFontW(h_ui, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-                            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                            CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE,
-                            L"Microsoft YaHei UI");
-    g_font_ver = CreateFontW(h_ver, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-                             DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                             CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE,
-                             L"Microsoft YaHei UI");
+    g_font_ui = win32_create_ui_font(13, g_dpi);
+    g_font_ver = win32_create_ui_font(14, g_dpi);
 }
 
 static void layout_controls(HWND hwnd, BOOL center_on_monitor) {
@@ -1289,38 +785,8 @@ static void layout_controls(HWND hwnd, BOOL center_on_monitor) {
     int wh = wr.bottom - wr.top;
 
     if (center_on_monitor) {
-        RECT owner_rc;
-        BOOL has_owner_rc = (g_owner_hwnd && IsWindow(g_owner_hwnd) &&
-                             !IsIconic(g_owner_hwnd) &&
-                             GetWindowRect(g_owner_hwnd, &owner_rc));
-        HMONITOR mon = NULL;
-        if (has_owner_rc) {
-            mon = MonitorFromRect(&owner_rc, MONITOR_DEFAULTTONEAREST);
-        } else {
-            POINT pt = { 0, 0 };
-            GetCursorPos(&pt);
-            mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-        }
-
-        MONITORINFO mi;
-        mi.cbSize = sizeof(mi);
-        if (GetMonitorInfoW(mon, &mi)) {
-            int x, y;
-            if (has_owner_rc) {
-                x = owner_rc.left + ((owner_rc.right - owner_rc.left) - ww) / 2;
-                y = owner_rc.top + ((owner_rc.bottom - owner_rc.top) - wh) / 2;
-            } else {
-                x = mi.rcWork.left + ((mi.rcWork.right - mi.rcWork.left) - ww) / 2;
-                y = mi.rcWork.top + ((mi.rcWork.bottom - mi.rcWork.top) - wh) / 2;
-            }
-            if (x + ww > mi.rcWork.right)
-                x = mi.rcWork.right - ww;
-            if (x < mi.rcWork.left)
-                x = mi.rcWork.left;
-            if (y + wh > mi.rcWork.bottom)
-                y = mi.rcWork.bottom - wh;
-            if (y < mi.rcWork.top)
-                y = mi.rcWork.top;
+        int x = 0, y = 0;
+        if (win32_calc_centered_pos(g_owner_hwnd, ww, wh, &x, &y)) {
             SetWindowPos(hwnd, NULL, x, y, ww, wh, SWP_NOZORDER | SWP_NOACTIVATE);
         } else {
             SetWindowPos(hwnd, NULL, 0, 0, ww, wh, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
@@ -1381,7 +847,6 @@ static void start_update_check(HWND hwnd) {
     job->hwnd = hwnd;
     job->cancelled = FALSE;
     wcsncpy(job->repo, g_repo, (sizeof(job->repo) / sizeof(job->repo[0])) - 1);
-    wcsncpy(job->install_dir, g_install_dir, (sizeof(job->install_dir) / sizeof(job->install_dir[0])) - 1);
     job->use_proxy = g_cfg.use_proxy;
     utf8_to_wide(g_cfg.proxy_url, job->proxy_url, sizeof(job->proxy_url) / sizeof(job->proxy_url[0]));
 
@@ -1453,9 +918,9 @@ static void handle_check_done(HWND hwnd, CheckResult *res) {
 static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_CREATE: {
-        g_dpi = query_window_dpi(hwnd);
+        g_dpi = win32_query_window_dpi(hwnd);
         rebuild_fonts();
-        enable_rounded_corners(hwnd);
+        win32_enable_rounded_corners(hwnd);
 
         WCHAR local_ver[256];
         read_local_version(g_install_dir, local_ver, sizeof(local_ver) / sizeof(local_ver[0]));
@@ -1477,9 +942,9 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                                       WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
                                       0, 0, 78, 32, hwnd, (HMENU)(INT_PTR)IDC_BTN_CLOSE, NULL, NULL);
 
-        SetWindowSubclass(g_chk_proxy, ctrl_subclass_proc, 1, (DWORD_PTR)&g_chk_state);
-        SetWindowSubclass(g_btn_check, ctrl_subclass_proc, 2, (DWORD_PTR)&g_btn_check_state);
-        SetWindowSubclass(g_btn_close, ctrl_subclass_proc, 3, (DWORD_PTR)&g_btn_close_state);
+        SetWindowSubclass(g_chk_proxy, win32_ctrl_subclass_proc, 1, (DWORD_PTR)&g_chk_state);
+        SetWindowSubclass(g_btn_check, win32_ctrl_subclass_proc, 2, (DWORD_PTR)&g_btn_check_state);
+        SetWindowSubclass(g_btn_close, win32_ctrl_subclass_proc, 3, (DWORD_PTR)&g_btn_close_state);
 
         layout_controls(hwnd, TRUE);
         SetFocus(g_btn_check);
@@ -1498,11 +963,11 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (!dis)
             break;
         if (dis->CtlID == IDC_BTN_CHECK) {
-            draw_rounded_button(dis, TRUE, &g_btn_check_state);
+            win32_draw_rounded_button(dis, TRUE, &g_btn_check_state, g_bg_brush, g_font_ui, g_dpi);
             return TRUE;
         }
         if (dis->CtlID == IDC_BTN_CLOSE) {
-            draw_rounded_button(dis, FALSE, &g_btn_close_state);
+            win32_draw_rounded_button(dis, FALSE, &g_btn_close_state, g_bg_brush, g_font_ui, g_dpi);
             return TRUE;
         }
         if (dis->CtlID == IDC_CHK_PROXY) {
@@ -1570,17 +1035,6 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
-/* ---------- Headless stdout helper ---------- */
-
-static void write_stdout_utf8(const char *s) {
-    HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
-    if (!hOut || hOut == INVALID_HANDLE_VALUE)
-        return;
-    DWORD len = (DWORD)strlen(s);
-    DWORD written = 0;
-    WriteFile(hOut, s, len, &written, NULL);
-}
-
 /* ---------- Entry point ---------- */
 
 int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrevInst, LPSTR lpCmdLine, int nCmdShow) {
@@ -1591,10 +1045,6 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrevInst, LPSTR lpCmdLine, int nC
     get_exe_dir(g_install_dir, sizeof(g_install_dir) / sizeof(g_install_dir[0]));
 
     BOOL check_only = FALSE;
-    BOOL has_proxy_override = FALSE;
-    BOOL proxy_override_val = FALSE;
-    WCHAR proxy_url_override[512];
-    proxy_url_override[0] = L'\0';
 
     int argc = 0;
     LPWSTR *argv = CommandLineToArgvW(GetCommandLineW(), &argc);
@@ -1611,23 +1061,9 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrevInst, LPSTR lpCmdLine, int nC
             } else if (_wcsicmp(argv[i], L"--mpv-pid") == 0 && i + 1 < argc) {
                 g_mpv_pid = (DWORD)_wtol(argv[++i]);
             } else if (_wcsicmp(argv[i], L"--owner-hwnd") == 0 && i + 1 < argc) {
-                unsigned long long val = _wcstoui64(argv[++i], NULL, 10);
-                if (val != 0) {
-                    HWND candidate = (HWND)(uintptr_t)val;
-                    if (IsWindow(candidate))
-                        g_owner_hwnd = candidate;
-                }
+                g_owner_hwnd = win32_parse_owner_hwnd(argv[++i]);
             } else if (_wcsicmp(argv[i], L"--check") == 0) {
                 check_only = TRUE;
-            } else if (_wcsicmp(argv[i], L"--use-proxy") == 0) {
-                has_proxy_override = TRUE;
-                proxy_override_val = TRUE;
-            } else if (_wcsicmp(argv[i], L"--no-proxy") == 0) {
-                has_proxy_override = TRUE;
-                proxy_override_val = FALSE;
-            } else if (_wcsicmp(argv[i], L"--proxy-url") == 0 && i + 1 < argc) {
-                wcsncpy(proxy_url_override, argv[++i], (sizeof(proxy_url_override) / sizeof(proxy_url_override[0])) - 1);
-                proxy_url_override[(sizeof(proxy_url_override) / sizeof(proxy_url_override[0])) - 1] = L'\0';
             }
         }
         LocalFree(argv);
@@ -1639,17 +1075,11 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrevInst, LPSTR lpCmdLine, int nC
     read_config(g_install_dir, &g_cfg);
 
     if (check_only) {
-        BOOL use_p = has_proxy_override ? proxy_override_val : g_cfg.use_proxy;
         WCHAR p_url[512];
-        if (proxy_url_override[0]) {
-            wcsncpy(p_url, proxy_url_override, (sizeof(p_url) / sizeof(p_url[0])) - 1);
-            p_url[(sizeof(p_url) / sizeof(p_url[0])) - 1] = L'\0';
-        } else {
-            utf8_to_wide(g_cfg.proxy_url, p_url, sizeof(p_url) / sizeof(p_url[0]));
-        }
+        utf8_to_wide(g_cfg.proxy_url, p_url, sizeof(p_url) / sizeof(p_url[0]));
 
         CheckResult res;
-        perform_check(g_repo, use_p, p_url, &res);
+        perform_check(g_repo, g_cfg.use_proxy, p_url, &res);
 
         char line[1024];
         if (res.status == CHECK_OK) {
@@ -1657,24 +1087,24 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrevInst, LPSTR lpCmdLine, int nC
             wide_to_utf8(res.latest_tag, tag_u8, sizeof(tag_u8));
             _snprintf(line, sizeof(line), "OK\t%s\n", tag_u8);
             line[sizeof(line) - 1] = '\0';
-            write_stdout_utf8(line);
+            win32_write_stdout_utf8(line);
             return 0;
         } else if (res.status == CHECK_RATELIMIT) {
             _snprintf(line, sizeof(line), "RATELIMIT\t%lu\n", (unsigned long)res.http_code);
             line[sizeof(line) - 1] = '\0';
-            write_stdout_utf8(line);
+            win32_write_stdout_utf8(line);
             return 2;
         } else {
             char err_u8[768];
             wide_to_utf8(res.error_msg, err_u8, sizeof(err_u8));
             _snprintf(line, sizeof(line), "ERROR\t%s\n", err_u8);
             line[sizeof(line) - 1] = '\0';
-            write_stdout_utf8(line);
+            win32_write_stdout_utf8(line);
             return 1;
         }
     }
 
-    enable_high_dpi();
+    win32_enable_dpi_awareness();
     InitializeCriticalSection(&g_job_cs);
 
     g_bg_brush = CreateSolidBrush(CLR_BG);
@@ -1689,14 +1119,14 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrevInst, LPSTR lpCmdLine, int nC
     wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
     wc.hbrBackground = g_bg_brush;
     wc.lpszClassName = L"MpvUpdaterGuiClass";
-    if (!RegisterClassExW(&wc))
+    if (!RegisterClassExW(&wc)) {
+        DeleteObject(g_bg_brush);
+        DeleteCriticalSection(&g_job_cs);
         return 1;
-
-    HWND owner = (g_owner_hwnd && IsWindow(g_owner_hwnd)) ? g_owner_hwnd : NULL;
-    g_owner_hwnd = owner;
+    }
 
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
-    DWORD exstyle = owner ? 0 : WS_EX_TOOLWINDOW;
+    DWORD exstyle = g_owner_hwnd ? 0 : WS_EX_TOOLWINDOW;
 
     g_hwnd = CreateWindowExW(exstyle,
                              L"MpvUpdaterGuiClass",
@@ -1704,9 +1134,12 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrevInst, LPSTR lpCmdLine, int nC
                              style,
                              CW_USEDEFAULT, CW_USEDEFAULT,
                              360, 180,
-                             owner, NULL, hInst, NULL);
-    if (!g_hwnd)
+                             g_owner_hwnd, NULL, hInst, NULL);
+    if (!g_hwnd) {
+        DeleteObject(g_bg_brush);
+        DeleteCriticalSection(&g_job_cs);
         return 1;
+    }
 
     ShowWindow(g_hwnd, SW_SHOW);
     UpdateWindow(g_hwnd);
@@ -1738,5 +1171,6 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrevInst, LPSTR lpCmdLine, int nC
     if (g_font_ui) DeleteObject(g_font_ui);
     if (g_font_ver) DeleteObject(g_font_ver);
     if (g_bg_brush) DeleteObject(g_bg_brush);
+    DeleteCriticalSection(&g_job_cs);
     return (int)msg.wParam;
 }

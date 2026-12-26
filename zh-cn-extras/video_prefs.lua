@@ -1,12 +1,12 @@
 --[[
-播放器偏好持久化与过期进度清理脚本 (video_prefs.lua)
-1. 独立记忆每个视频的 sub-scale（以及 secondary-sub-scale）并持久化到 portable_config/sub_scales.json：
-   - 为视频 A 调大/调小字幕后，立即只记录视频 A 的字幕大小；
-   - 切到未调整过的视频 B 时，自动恢复默认基准字幕大小（不会串味）；
-   - 再次打开视频 A（即使超过 7 天或播完重看）仍恢复视频 A 的专属字幕大小。
-2. 全局记忆播放器音量与静音状态到 portable_config/global_prefs.json。
-3. 同步并持久化 ModernZ 控制条布局与图标主题到 portable_config/script-opts/modernz.conf。
-4. 启动时在后台静默清理 watch_later 目录下超过 7 天未修改的过期进度文件。
+播放器偏好持久化、播放体验增强与过期进度清理脚本 (video_prefs.lua)
+1. 独立记忆每个视频的字幕大小（sub-scale / secondary-sub-scale）与字幕延迟（sub-delay / secondary-sub-delay），
+   持久化到 portable_config/sub_scales.json，切视频不串味。
+2. 全局记忆播放器音量、静音状态、长按右方向键倍速与自动跳过片头/片尾开关到 portable_config/global_prefs.json。
+3. 长按右方向键临时倍速快进（默认 2.0x，松手自动恢复原速；短按仍为快进 5 秒），零播放/拖动开销。
+4. 自动识别并跳过片头/片尾章节（OP / Opening / Intro / ED / Ending / 片头 / 片尾等），每章最多自动跳过一次，不干扰手动回看。
+5. 同步并持久化 ModernZ 控制条布局与图标主题到 portable_config/script-opts/modernz.conf。
+6. 启动时静默清理 watch_later 目录下超过 7 天未修改的过期进度文件。
 ]]
 
 local mp = require "mp"
@@ -25,10 +25,14 @@ local MODERNZ_CONF_PATH = mp.command_native({"expand-path", "~~/script-opts/mode
 
 local base_sub_scale = mp.get_property_number("sub-scale", 1.0)
 local base_sec_scale = mp.get_property_number("secondary-sub-scale", 1.0)
+local base_sub_delay = mp.get_property_number("sub-delay", 0.0)
+local base_sec_delay = mp.get_property_number("secondary-sub-delay", 0.0)
 
 local applying = false
 local current_key = nil
 local db = nil
+local sub_save_timer = nil
+local sub_dirty = false
 
 local function round3(v)
     return math.floor(v * 1000 + 0.5) / 1000
@@ -65,8 +69,20 @@ local function save_db()
     local store = load_db()
     prune_db_if_needed(store)
     if not common.write_json(SUB_SCALES_PATH, store) then
-        msg.warn("无法写入字幕大小记忆文件: " .. tostring(SUB_SCALES_PATH))
+        msg.warn("无法写入字幕偏好记忆文件: " .. tostring(SUB_SCALES_PATH))
     end
+end
+
+local function flush_sub_prefs()
+    if sub_save_timer then
+        sub_save_timer:kill()
+        sub_save_timer = nil
+    end
+    if not sub_dirty then
+        return
+    end
+    sub_dirty = false
+    save_db()
 end
 
 local function get_video_key()
@@ -84,13 +100,16 @@ local function get_video_key()
     return full
 end
 
-local function on_file_loaded()
+local function apply_video_sub_prefs()
+    flush_sub_prefs()
     current_key = get_video_key()
     local store = load_db()
     local entry = current_key and store[current_key] or nil
 
     local target_sub = (type(entry) == "table" and tonumber(entry.sub_scale)) or base_sub_scale
     local target_sec = (type(entry) == "table" and tonumber(entry.sec_scale)) or base_sec_scale
+    local target_delay = (type(entry) == "table" and tonumber(entry.sub_delay)) or base_sub_delay
+    local target_sec_delay = (type(entry) == "table" and tonumber(entry.sec_delay)) or base_sec_delay
 
     applying = true
     if not approx_eq(mp.get_property_number("sub-scale", base_sub_scale), target_sub) then
@@ -99,34 +118,56 @@ local function on_file_loaded()
     if not approx_eq(mp.get_property_number("secondary-sub-scale", base_sec_scale), target_sec) then
         mp.set_property_number("secondary-sub-scale", target_sec)
     end
+    if not approx_eq(mp.get_property_number("sub-delay", base_sub_delay), target_delay) then
+        mp.set_property_number("sub-delay", target_delay)
+    end
+    if not approx_eq(mp.get_property_number("secondary-sub-delay", base_sec_delay), target_sec_delay) then
+        mp.set_property_number("secondary-sub-delay", target_sec_delay)
+    end
     applying = false
 end
 
-local function on_scale_changed()
+local function on_sub_pref_changed()
     if applying or not current_key then
         return
     end
     local cur_sub = round3(mp.get_property_number("sub-scale", base_sub_scale))
     local cur_sec = round3(mp.get_property_number("secondary-sub-scale", base_sec_scale))
+    local cur_delay = round3(mp.get_property_number("sub-delay", base_sub_delay))
+    local cur_sec_delay = round3(mp.get_property_number("secondary-sub-delay", base_sec_delay))
     local store = load_db()
 
-    if approx_eq(cur_sub, base_sub_scale) and approx_eq(cur_sec, base_sec_scale) then
+    if approx_eq(cur_sub, base_sub_scale)
+        and approx_eq(cur_sec, base_sec_scale)
+        and approx_eq(cur_delay, base_sub_delay)
+        and approx_eq(cur_sec_delay, base_sec_delay)
+    then
         if store[current_key] ~= nil then
             store[current_key] = nil
-            save_db()
+            sub_dirty = true
         end
     else
-        store[current_key] = {
+        local entry = {
             sub_scale = cur_sub,
             sec_scale = cur_sec,
             ts = os.time(),
         }
-        save_db()
+        if not approx_eq(cur_delay, base_sub_delay) then
+            entry.sub_delay = cur_delay
+        end
+        if not approx_eq(cur_sec_delay, base_sec_delay) then
+            entry.sec_delay = cur_sec_delay
+        end
+        store[current_key] = entry
+        sub_dirty = true
     end
-end
 
-local function on_end_file()
-    current_key = nil
+    if sub_dirty then
+        if sub_save_timer then
+            sub_save_timer:kill()
+        end
+        sub_save_timer = mp.add_timeout(0.25, flush_sub_prefs)
+    end
 end
 
 -- 启动时清理超过 7 天的过期 watch_later 文件（配合 C 层 7 天过期判断，保持目录整洁）
@@ -150,24 +191,39 @@ local function cleanup_expired_watch_later()
     end
 end
 
--- 全局记住播放器音量大小与静音状态 (portable_config/global_prefs.json)
+-- 全局偏好持久化 (portable_config/global_prefs.json)
+local global_prefs = {
+    hold_speed = 2.0,
+    auto_skip_oped = true,
+}
 local global_applying = false
 local global_save_timer = nil
 local global_dirty = false
 
+local function sync_pref_user_data()
+    mp.set_property_number("user-data/zh-prefs/hold-speed", global_prefs.hold_speed)
+    mp.set_property_bool("user-data/zh-prefs/auto-skip-oped", global_prefs.auto_skip_oped)
+end
+
 local function load_global_prefs()
     local parsed = common.read_json(GLOBAL_PREFS_PATH)
-    if not parsed then
-        return
+    if parsed then
+        global_applying = true
+        if type(parsed.volume) == "number" then
+            mp.set_property_number("volume", parsed.volume)
+        end
+        if type(parsed.mute) == "boolean" then
+            mp.set_property_bool("mute", parsed.mute)
+        end
+        if type(parsed.hold_speed) == "number" and (parsed.hold_speed == 0 or (parsed.hold_speed >= 1.25 and parsed.hold_speed <= 8.0)) then
+            global_prefs.hold_speed = round3(parsed.hold_speed)
+        end
+        if type(parsed.auto_skip_oped) == "boolean" then
+            global_prefs.auto_skip_oped = parsed.auto_skip_oped
+        end
+        global_applying = false
     end
-    global_applying = true
-    if type(parsed.volume) == "number" then
-        mp.set_property_number("volume", parsed.volume)
-    end
-    if type(parsed.mute) == "boolean" then
-        mp.set_property_bool("mute", parsed.mute)
-    end
-    global_applying = false
+    sync_pref_user_data()
 end
 
 local function flush_global_prefs()
@@ -186,10 +242,12 @@ local function flush_global_prefs()
     common.write_json(GLOBAL_PREFS_PATH, {
         volume = round3(vol),
         mute = mp.get_property_bool("mute", false),
+        hold_speed = global_prefs.hold_speed,
+        auto_skip_oped = global_prefs.auto_skip_oped,
     })
 end
 
-local function on_global_audio_changed()
+local function schedule_global_prefs_save()
     if global_applying then
         return
     end
@@ -199,6 +257,259 @@ local function on_global_audio_changed()
     end
     global_save_timer = mp.add_timeout(0.3, flush_global_prefs)
 end
+
+-- 长按右方向键临时倍速快进（短按快进 5 秒，松手自动恢复原速）
+local HOLD_DELAY_SEC = 0.28
+local hold_state = {
+    timer = nil,
+    active = false,
+    saved_speed = 1.0,
+}
+
+local function cancel_hold_timer()
+    if hold_state.timer then
+        hold_state.timer:kill()
+        hold_state.timer = nil
+    end
+end
+
+local function restore_hold_speed(show_notice)
+    cancel_hold_timer()
+    if not hold_state.active then
+        return
+    end
+    hold_state.active = false
+    local target = hold_state.saved_speed or 1.0
+    if target <= 0 then
+        target = 1.0
+    end
+    mp.set_property_number("speed", target)
+    if show_notice then
+        mp.osd_message(string.format("恢复 %.2gx 播放", target), 0.8)
+    end
+end
+
+local function on_right_hold(info)
+    local ev = (type(info) == "table" and info.event) or "press"
+    local canceled = type(info) == "table" and info.canceled == true
+    local hs = global_prefs.hold_speed or 0
+
+    -- 未启用长按倍速、处于暂停或空闲状态时，退化为普通快进 5 秒
+    local allow_hold = hs > 1.0
+        and not mp.get_property_bool("idle-active", true)
+        and not mp.get_property_bool("pause", false)
+        and not (mp.get_property_bool("current-tracks/video/image", false)
+                 and not mp.get_property_bool("current-tracks/audio/selected", false))
+
+    if ev == "press" then
+        mp.commandv("seek", "5")
+        return
+    end
+
+    if not allow_hold and not hold_state.active and not hold_state.timer then
+        if ev == "down" or ev == "repeat" then
+            mp.commandv("seek", "5")
+        end
+        return
+    end
+
+    if ev == "down" then
+        cancel_hold_timer()
+        hold_state.timer = mp.add_timeout(HOLD_DELAY_SEC, function()
+            hold_state.timer = nil
+            if mp.get_property_bool("pause", false) or mp.get_property_bool("idle-active", true) then
+                return
+            end
+            hold_state.saved_speed = mp.get_property_number("speed", 1.0)
+            hold_state.active = true
+            mp.set_property_number("speed", hs)
+            mp.osd_message(string.format("⏩ %.1fx 倍速快进中...", hs), 30)
+        end)
+    elseif ev == "repeat" then
+        -- 等待阈值或倍速快进中均不做重复 seek
+        return
+    elseif ev == "up" then
+        if hold_state.active then
+            restore_hold_speed(true)
+        else
+            cancel_hold_timer()
+            if not canceled then
+                mp.commandv("seek", "5")
+            end
+        end
+    end
+end
+
+mp.add_key_binding(nil, "right-hold", on_right_hold, { complex = true })
+
+mp.register_script_message("video-prefs/set-hold-speed", function(val)
+    local num = tonumber(val)
+    if not num or (num ~= 0 and (num < 1.25 or num > 8.0)) then
+        return
+    end
+    restore_hold_speed(false)
+    global_prefs.hold_speed = round3(num)
+    sync_pref_user_data()
+    global_dirty = true
+    flush_global_prefs()
+    if global_prefs.hold_speed == 0 then
+        mp.osd_message("长按右方向键倍速快进：已关闭", 2)
+    else
+        mp.osd_message(string.format("长按右方向键倍速快进：%.1fx", global_prefs.hold_speed), 2)
+    end
+end)
+
+-- 自动跳过片头 / 片尾章节（OP / ED）
+local MIN_VIDEO_DURATION_FOR_SKIP = 240 -- 至少 4 分钟视频才启用自动跳过，避免误跳短片/MV
+local MIN_OPED_DURATION = 5
+local MAX_OPED_DURATION = 210 -- 3.5 分钟上限，防止误标正文大章节被跳过
+local skipped_chapters = {}
+
+local function classify_oped_title(raw_title)
+    if type(raw_title) ~= "string" then
+        return nil
+    end
+    local s = common.trim(raw_title):lower()
+    if s == "" then
+        return nil
+    end
+    -- 去掉常见首尾括号与分隔符
+    s = s:gsub("^[%[%(【（_%-:%s]+", ""):gsub("[%])】）_%-:%s]+$", "")
+    if s == "" then
+        return nil
+    end
+
+    -- OP / 片头识别
+    if s:match("^op%s*%d*$")
+        or s:match("^op%s*[:%-–/]")
+        or s:match("^ncop%s*%d*$")
+        or s:match("^opening%f[%W]")
+        or s:match("^intro%f[%W]")
+        or s:find("片头", 1, true)
+        or s:find("片頭", 1, true)
+        or s:find("主题曲", 1, true)
+        or s:find("主題曲", 1, true)
+        or s:find("オープニング", 1, true)
+        or s:find("オプニング", 1, true)
+    then
+        return "op"
+    end
+
+    -- ED / 片尾 / 下集预告识别
+    if s:match("^ed%s*%d*$")
+        or s:match("^ed%s*[:%-–/]")
+        or s:match("^nced%s*%d*$")
+        or s:match("^ending%f[%W]")
+        or s:match("^outro%f[%W]")
+        or s:match("^end%s+credits%f[%W]")
+        or s == "credits"
+        or s:match("^preview%f[%W]")
+        or s:match("^next%s+episode%f[%W]")
+        or s:find("片尾", 1, true)
+        or s:find("下集预告", 1, true)
+        or s:find("下集預告", 1, true)
+        or s:find("次回予告", 1, true)
+        or s:find("エンディング", 1, true)
+    then
+        return "ed"
+    end
+
+    return nil
+end
+
+local function skip_chapter_at(ch_idx, chapters, duration, is_auto)
+    if not ch_idx or ch_idx < 0 or type(chapters) ~= "table" then
+        return false
+    end
+    local chap = chapters[ch_idx + 1]
+    if not chap then
+        return false
+    end
+    local chap_start = tonumber(chap.time) or 0
+    local next_chap = chapters[ch_idx + 2]
+    local chap_end = (next_chap and tonumber(next_chap.time)) or duration or 0
+    local chap_dur = chap_end - chap_start
+
+    local kind = classify_oped_title(chap.title)
+    if is_auto then
+        if not kind then
+            return false
+        end
+        if not duration or duration < MIN_VIDEO_DURATION_FOR_SKIP then
+            return false
+        end
+        if chap_dur < MIN_OPED_DURATION or chap_dur > MAX_OPED_DURATION then
+            return false
+        end
+        if skipped_chapters[ch_idx] then
+            return false
+        end
+        skipped_chapters[ch_idx] = true
+    end
+
+    local target
+    if next_chap and tonumber(next_chap.time) then
+        target = tonumber(next_chap.time)
+    elseif duration and duration > 1 then
+        target = math.max(chap_start, duration - 0.5)
+    else
+        return false
+    end
+
+    mp.set_property_number("time-pos", target)
+    local label = kind == "op" and "片头" or (kind == "ed" and "片尾" or "当前章节")
+    local title = common.trim(chap.title or "")
+    local prefix = is_auto and "已自动跳过" or "已跳过"
+    if title ~= "" then
+        mp.osd_message(string.format("%s%s：%s", prefix, label, title), 2.5)
+    else
+        mp.osd_message(string.format("%s%s", prefix, label), 2.5)
+    end
+    return true
+end
+
+local function check_auto_skip_oped(ch)
+    if not global_prefs.auto_skip_oped then
+        return
+    end
+    local idx = ch
+    if idx == nil then
+        idx = mp.get_property_number("chapter")
+    end
+    if not idx or idx < 0 then
+        return
+    end
+    local chapters = mp.get_property_native("chapter-list")
+    local duration = mp.get_property_number("duration")
+    if type(chapters) ~= "table" or #chapters < 2 then
+        return
+    end
+    skip_chapter_at(idx, chapters, duration, true)
+end
+
+mp.register_script_message("video-prefs/toggle-auto-skip-oped", function()
+    global_prefs.auto_skip_oped = not global_prefs.auto_skip_oped
+    sync_pref_user_data()
+    global_dirty = true
+    flush_global_prefs()
+    mp.osd_message("自动跳过片头/片尾：" .. (global_prefs.auto_skip_oped and "已开启" or "已关闭"), 2)
+    if global_prefs.auto_skip_oped then
+        check_auto_skip_oped(nil)
+    end
+end)
+
+mp.register_script_message("video-prefs/skip-oped", function()
+    local chapters = mp.get_property_native("chapter-list")
+    local duration = mp.get_property_number("duration")
+    if type(chapters) ~= "table" or #chapters < 2 then
+        mp.osd_message("当前视频没有章节信息", 2)
+        return
+    end
+    local idx = mp.get_property_number("chapter", 0)
+    if not skip_chapter_at(idx, chapters, duration, false) then
+        mp.osd_message("已在最后一个章节", 2)
+    end
+end)
 
 -- ModernZ 布局与图标主题持久化 (portable_config/script-opts/modernz.conf)
 local function read_conf_value(content, key)
@@ -279,15 +590,46 @@ mp.register_script_message("modernz-ui/set-icon-theme", function(theme)
     apply_modernz_opt("icon_theme", "icon-theme", theme, "控制条图标主题已切换并保存：")
 end)
 
+local function on_file_loaded()
+    skipped_chapters = {}
+    apply_video_sub_prefs()
+    mp.add_timeout(0.15, function()
+        check_auto_skip_oped(nil)
+    end)
+end
+
+local function on_end_file()
+    restore_hold_speed(false)
+    flush_sub_prefs()
+    current_key = nil
+    skipped_chapters = {}
+end
+
+local function on_shutdown()
+    restore_hold_speed(false)
+    flush_sub_prefs()
+    flush_global_prefs()
+end
+
 load_global_prefs()
 sync_modernz_state()
 
 mp.register_event("file-loaded", on_file_loaded)
 mp.register_event("end-file", on_end_file)
-mp.register_event("shutdown", flush_global_prefs)
-mp.observe_property("sub-scale", "number", on_scale_changed)
-mp.observe_property("secondary-sub-scale", "number", on_scale_changed)
-mp.observe_property("volume", "number", on_global_audio_changed)
-mp.observe_property("mute", "bool", on_global_audio_changed)
+mp.register_event("shutdown", on_shutdown)
+mp.observe_property("sub-scale", "number", on_sub_pref_changed)
+mp.observe_property("secondary-sub-scale", "number", on_sub_pref_changed)
+mp.observe_property("sub-delay", "number", on_sub_pref_changed)
+mp.observe_property("secondary-sub-delay", "number", on_sub_pref_changed)
+mp.observe_property("volume", "number", schedule_global_prefs_save)
+mp.observe_property("mute", "bool", schedule_global_prefs_save)
+mp.observe_property("pause", "bool", function(_, paused)
+    if paused then
+        restore_hold_speed(false)
+    end
+end)
+mp.observe_property("chapter", "number", function(_, ch)
+    check_auto_skip_oped(ch)
+end)
 
 mp.add_timeout(2, cleanup_expired_watch_later)

@@ -8,14 +8,8 @@ local mp = require("mp")
 local utils = require("mp.utils")
 local msg = require("mp.msg")
 
-local BITMAP_CODECS = {
-    hdmv_pgs_subtitle = true,
-    dvd_subtitle = true,
-    dvb_subtitle = true,
-    xsub = true,
-    pgssub = true,
-    vobsub = true,
-}
+package.path = mp.command_native({"expand-path", "~~/script-modules/?.lua"}) .. ";" .. package.path
+local common = require("zh_common")
 
 local LANG_TAGS = {
     ["简体中文"] = "zh-hans",
@@ -31,6 +25,20 @@ local LANG_TAGS = {
 }
 
 local PREFETCH_MARGIN_MS = 25000 -- 前方剩余缓冲不足 25 秒时提前预取下一段
+
+local PATHS
+do
+    local exe_dir = common.get_exe_dir()
+    local temp_root = ((os.getenv("TEMP") or os.getenv("TMP") or "."):gsub("[/\\]+$", ""))
+    PATHS = {
+        exe_dir = exe_dir,
+        helper_exe = utils.join_path(exe_dir, "mpv-ai-sub.exe"),
+        config_path = utils.join_path(exe_dir, "portable_config\\script-opts\\ai_sub.json"),
+        dict_dir = utils.join_path(exe_dir, "portable_config\\ai-sub-dict"),
+        cache_dir = utils.join_path(temp_root, "mpv-ai-sub-cache"),
+        temp_root = temp_root,
+    }
+end
 
 local state = {
     job_id = 0,
@@ -52,12 +60,7 @@ local state = {
     full_flushed_done = 0,
     active_job = nil,
     monitor_timer = nil,
-    need_config_prompted = false,
 }
-
-local function trim(s)
-    return ((s or ""):gsub("^%s+", ""):gsub("%s+$", ""))
-end
 
 local function set_busy(busy, status_text)
     state.busy = busy
@@ -102,50 +105,28 @@ local function cleanup_temp_files()
     end
 end
 
-local function get_exe_dir()
-    local dir = mp.command_native({"expand-path", "~~exe_dir/"})
-    if dir and dir ~= "" then
-        dir = dir:gsub("[/\\]+$", "")
-        if dir:match("^[A-Za-z]:$") then
-            dir = dir .. "\\"
-        end
-        return dir
-    end
-    local sdir = mp.get_script_directory() or "."
-    local parent1 = utils.split_path(sdir)
-    local parent2 = utils.split_path((parent1:gsub("[/\\]+$", "")))
-    return (parent2:gsub("[/\\]+$", ""))
+local function reset_job_state(done_flag)
+    state.full_done = done_flag
+    state.preview_busy = false
+    state.preview_disabled = done_flag
+    state.preview_sid = nil
+    state.full_sid = nil
+    state.cov_start_ms = nil
+    state.cov_end_ms = nil
+    state.full_cov_end_ms = -1
+    state.full_flushed_done = 0
+    state.active_job = nil
 end
 
-local function get_paths()
-    local exe_dir = get_exe_dir()
-    local temp_root = os.getenv("TEMP") or os.getenv("TMP") or "."
-    temp_root = (temp_root:gsub("[/\\]+$", ""))
-    return {
-        exe_dir = exe_dir,
-        helper_exe = utils.join_path(exe_dir, "mpv-ai-sub.exe"),
-        config_path = utils.join_path(exe_dir, "portable_config\\script-opts\\ai_sub.json"),
-        dict_dir = utils.join_path(exe_dir, "portable_config\\ai-sub-dict"),
-        cache_dir = utils.join_path(temp_root, "mpv-ai-sub-cache"),
-        temp_root = temp_root,
-    }
-end
-
-local function read_config(config_path)
+local function read_config()
     local cfg = {
         target_lang = "简体中文",
         custom_lang = "",
         output_mode = "pure",
         save_next_to_video = false,
     }
-    local f = io.open(config_path, "rb")
-    if not f then
-        return cfg
-    end
-    local content = f:read("*a")
-    f:close()
-    local parsed = utils.parse_json(content or "")
-    if type(parsed) == "table" then
+    local parsed = common.read_json(PATHS.config_path)
+    if parsed then
         for k, v in pairs(parsed) do
             cfg[k] = v
         end
@@ -154,10 +135,11 @@ local function read_config(config_path)
 end
 
 local function effective_target_lang(cfg)
-    if cfg.target_lang == "自定义" and trim(cfg.custom_lang) ~= "" then
-        return trim(cfg.custom_lang)
+    if cfg.target_lang == "自定义" and common.trim(cfg.custom_lang) ~= "" then
+        return common.trim(cfg.custom_lang)
     end
-    return trim(cfg.target_lang) ~= "" and trim(cfg.target_lang) or "简体中文"
+    local lang = common.trim(cfg.target_lang)
+    return lang ~= "" and lang or "简体中文"
 end
 
 local function lang_to_tag(lang)
@@ -176,9 +158,7 @@ local function fnv1a_hex(s)
         local bit = 1
         local a, c = hash, b
         for _ = 1, 32 do
-            local ab = a % 2
-            local cb = c % 2
-            if ab ~= cb then
+            if (a % 2) ~= (c % 2) then
                 xor = xor + bit
             end
             a = math.floor(a / 2)
@@ -191,8 +171,7 @@ local function fnv1a_hex(s)
 end
 
 local function sanitize_filename(name)
-    local s = (name or "subtitle"):gsub('[<>:"/\\|%?%*]', "_")
-    s = trim(s)
+    local s = common.trim((name or "subtitle"):gsub('[<>:"/\\|%?%*]', "_"))
     if #s > 80 then
         s = s:sub(1, 80)
     end
@@ -200,15 +179,10 @@ local function sanitize_filename(name)
 end
 
 local function is_bitmap_track(t)
-    local codec = (t.codec or ""):lower()
-    return BITMAP_CODECS[codec] == true
+    return common.BITMAP_CODECS[(t.codec or ""):lower()] == true
 end
 
-local function norm_path(p)
-    return (p or ""):gsub("/", "\\"):lower()
-end
-
-local function is_ai_generated_track(t, cache_dir)
+local function is_ai_generated_track(t)
     if not t or t.type ~= "sub" then
         return false
     end
@@ -216,33 +190,29 @@ local function is_ai_generated_track(t, cache_dir)
         return true
     end
     if t.external and t["external-filename"] then
-        local ep = norm_path(t["external-filename"])
-        if state.active_ai_path and state.active_ai_path ~= "" and ep == norm_path(state.active_ai_path) then
+        local ep = common.norm_path(t["external-filename"])
+        if state.active_ai_path and state.active_ai_path ~= "" and ep == common.norm_path(state.active_ai_path) then
             return true
         end
-        if cache_dir and cache_dir ~= "" then
-            local nc = norm_path(cache_dir)
+        if PATHS.cache_dir and PATHS.cache_dir ~= "" then
+            local nc = common.norm_path(PATHS.cache_dir)
             if ep:sub(1, #nc) == nc then
                 return true
             end
         end
     end
     local title = t.title or ""
-    if title == "AI 预览字幕" or title:sub(1, #"AI 译文") == "AI 译文" or
-       title:sub(1, #"简繁转换 (") == "简繁转换 (" then
-        return true
-    end
-    return false
+    return title == "AI 预览字幕"
+        or title:sub(1, #"AI 译文") == "AI 译文"
+        or title:sub(1, #"简繁转换 (") == "简繁转换 ("
 end
 
 local function collect_text_sub_tracks()
-    local paths = get_paths()
     local tracks = mp.get_property_native("track-list") or {}
     local out = {}
     for _, t in ipairs(tracks) do
-        if t.type == "sub" and not is_bitmap_track(t) and not is_ai_generated_track(t, paths.cache_dir) then
-            local parts = {}
-            parts[#parts + 1] = string.format("#%d", t.id)
+        if t.type == "sub" and not is_bitmap_track(t) and not is_ai_generated_track(t) then
+            local parts = { string.format("#%d", t.id) }
             if t.title and t.title ~= "" then
                 parts[#parts + 1] = t.title
             elseif t.lang and t.lang ~= "" then
@@ -291,15 +261,15 @@ local function find_target_track(explicit_sid)
 end
 
 local function get_video_title()
-    local media_title = trim(mp.get_property("media-title") or "")
-    local filename = trim(mp.get_property("filename/no-ext") or "")
+    local filename = common.trim(mp.get_property("filename/no-ext") or "")
     if filename ~= "" then
         return filename
     end
+    local media_title = common.trim(mp.get_property("media-title") or "")
     return media_title ~= "" and media_title or "Unknown Video"
 end
 
-local function compute_output_path(paths, cfg, source_ext, track_id)
+local function compute_output_path(cfg, source_ext, track_id)
     local lang = effective_target_lang(cfg)
     local tag = lang_to_tag(lang)
     local mode_suffix = (cfg.output_mode == "bilingual") and ".bi" or ""
@@ -307,8 +277,7 @@ local function compute_output_path(paths, cfg, source_ext, track_id)
     local stem = sanitize_filename(mp.get_property("filename/no-ext") or "subtitle")
     local ext = source_ext or ".ass"
 
-    local is_url = video_path:match("^[a-zA-Z][a-zA-Z0-9+%-%.]*://") ~= nil
-    if cfg.save_next_to_video and video_path ~= "" and not is_url then
+    if cfg.save_next_to_video and video_path ~= "" and not common.is_url(video_path) then
         local vdir = utils.split_path(video_path)
         if vdir and vdir ~= "" then
             return utils.join_path(vdir, string.format("%s.%s%s%s", stem, tag, mode_suffix, ext))
@@ -316,7 +285,7 @@ local function compute_output_path(paths, cfg, source_ext, track_id)
     end
 
     local h = fnv1a_hex(video_path .. "|" .. tostring(track_id) .. "|" .. tag .. mode_suffix)
-    return utils.join_path(paths.cache_dir, string.format("%s_%s.%s%s%s", stem, h, tag, mode_suffix, ext))
+    return utils.join_path(PATHS.cache_dir, string.format("%s_%s.%s%s%s", stem, h, tag, mode_suffix, ext))
 end
 
 local function read_full_progress(path)
@@ -345,11 +314,11 @@ local function find_sub_track_id_by_path(target_path)
     if not target_path or target_path == "" then
         return nil
     end
-    local want = norm_path(target_path)
+    local want = common.norm_path(target_path)
     local tracks = mp.get_property_native("track-list") or {}
     local found = nil
     for _, t in ipairs(tracks) do
-        if t.type == "sub" and t.external and norm_path(t["external-filename"]) == want then
+        if t.type == "sub" and t.external and common.norm_path(t["external-filename"]) == want then
             found = t.id
         end
     end
@@ -357,11 +326,11 @@ local function find_sub_track_id_by_path(target_path)
 end
 
 local function remove_ai_sub_tracks(paths_set, cache_dir)
-    local norm_cache = cache_dir and norm_path(cache_dir) or nil
+    local norm_cache = cache_dir and common.norm_path(cache_dir) or nil
     local targets = {}
     for _, p in ipairs(paths_set or {}) do
         if p and p ~= "" then
-            targets[norm_path(p)] = true
+            targets[common.norm_path(p)] = true
         end
     end
     local tracks = mp.get_property_native("track-list") or {}
@@ -369,7 +338,7 @@ local function remove_ai_sub_tracks(paths_set, cache_dir)
     for i = #tracks, 1, -1 do
         local t = tracks[i]
         if t.type == "sub" and t.external then
-            local ep = norm_path(t["external-filename"])
+            local ep = common.norm_path(t["external-filename"])
             local in_cache = norm_cache and ep:sub(1, #norm_cache) == norm_cache
             if targets[ep] or in_cache then
                 mp.commandv("sub-remove", tostring(t.id))
@@ -391,6 +360,22 @@ local function replace_and_select_sub(path, title, cleanup_paths, cache_dir)
     return sid
 end
 
+local function build_translate_args(input_sub, output_sub, video_title, extra_args)
+    local args = {
+        PATHS.helper_exe,
+        "--translate",
+        "--config", PATHS.config_path,
+        "--input", input_sub,
+        "--output", output_sub,
+        "--title", video_title,
+        "--dict-dir", PATHS.dict_dir,
+    }
+    for _, a in ipairs(extra_args or {}) do
+        args[#args + 1] = a
+    end
+    return args
+end
+
 local function run_preview_window(job, anchor_ms, before_n, after_n)
     if not job or job.id ~= state.job_id then
         return
@@ -407,34 +392,21 @@ local function run_preview_window(job, anchor_ms, before_n, after_n)
         playback_only = false,
         capture_stdout = true,
         capture_stderr = true,
-        args = {
-            job.paths.helper_exe,
-            "--translate",
-            "--config", job.paths.config_path,
-            "--input", job.input_sub,
-            "--output", job.preview_output,
-            "--title", job.video_title,
-            "--dict-dir", job.paths.dict_dir,
+        args = build_translate_args(job.input_sub, job.preview_output, job.video_title, {
             "--window-ms", tostring(target_ms),
             "--window-before", tostring(before_n or 5),
             "--window-after", tostring(after_n or 15),
             "--cache", job.preview_cache,
-        },
+        }),
     }, function(success, res, _)
         state.preview_busy = false
-        if job.id ~= state.job_id or state.full_done then
-            return
-        end
-        if not success or not res then
+        if job.id ~= state.job_id or state.full_done or not success or not res then
             return
         end
 
         local stdout = res.stdout or ""
-        if res.status == 3 or stdout:find("NEED_CONFIG", 1, true) then
-            state.preview_disabled = true
-            return
-        end
-        if stdout:find("LOCAL_FAST", 1, true) or stdout:find("SKIP_SHORT", 1, true) then
+        if res.status == 3 or stdout:find("NEED_CONFIG", 1, true) or
+           stdout:find("LOCAL_FAST", 1, true) or stdout:find("SKIP_SHORT", 1, true) then
             state.preview_disabled = true
             return
         end
@@ -493,7 +465,7 @@ local function monitor_translation()
                     job.output_sub,
                     "AI 译文 (" .. job.target_lang .. ")",
                     { job.preview_output, job.output_sub },
-                    job.paths.cache_dir
+                    PATHS.cache_dir
                 )
             end
             -- Full stream is ahead of playback; no preview prefetch needed while within covered range
@@ -504,10 +476,7 @@ local function monitor_translation()
     end
 
     -- 2. Otherwise (before full stream catches up, or user seeked ahead): lookahead prefetch
-    if state.preview_disabled or state.preview_busy then
-        return
-    end
-    if not pos then
+    if state.preview_disabled or state.preview_busy or not pos then
         return
     end
 
@@ -521,7 +490,7 @@ local function monitor_translation()
     end
 end
 
-local function launch_dual_stage(paths, input_sub, output_sub, source_ext, video_title, target_lang, cleanup_input)
+local function launch_dual_stage(input_sub, output_sub, source_ext, video_title, target_lang, cleanup_input)
     state.job_id = state.job_id + 1
     local job_id = state.job_id
 
@@ -529,13 +498,12 @@ local function launch_dual_stage(paths, input_sub, output_sub, source_ext, video
     cleanup_temp_files()
 
     local tag = fnv1a_hex(tostring(os.time()) .. "|" .. tostring(job_id) .. "|" .. output_sub)
-    local preview_output = utils.join_path(paths.cache_dir, string.format("preview_%s%s", tag, source_ext or ".ass"))
-    local preview_cache = utils.join_path(paths.cache_dir, string.format("preview_%s.cache", tag))
-    local progress_file = utils.join_path(paths.cache_dir, string.format("progress_%s.txt", tag))
+    local preview_output = utils.join_path(PATHS.cache_dir, string.format("preview_%s%s", tag, source_ext or ".ass"))
+    local preview_cache = utils.join_path(PATHS.cache_dir, string.format("preview_%s.cache", tag))
+    local progress_file = utils.join_path(PATHS.cache_dir, string.format("progress_%s.txt", tag))
 
     local job = {
         id = job_id,
-        paths = paths,
         input_sub = input_sub,
         output_sub = output_sub,
         preview_output = preview_output,
@@ -543,23 +511,13 @@ local function launch_dual_stage(paths, input_sub, output_sub, source_ext, video
         progress_file = progress_file,
         video_title = video_title,
         target_lang = target_lang or "简体中文",
-        cleanup_input = cleanup_input,
     }
 
-    state.full_done = false
-    state.preview_busy = false
-    state.preview_disabled = false
-    state.preview_sid = nil
-    state.full_sid = nil
+    reset_job_state(false)
     state.preview_output = preview_output
     state.preview_cache = preview_cache
     state.progress_file = progress_file
-    state.cov_start_ms = nil
-    state.cov_end_ms = nil
-    state.full_cov_end_ms = -1
-    state.full_flushed_done = 0
     state.active_job = job
-    state.need_config_prompted = false
 
     set_busy(true, "翻译中...")
     show_osd("AI 字幕翻译中（优先加载当前片段，后台流式翻译整篇字幕）...", 5)
@@ -575,16 +533,9 @@ local function launch_dual_stage(paths, input_sub, output_sub, source_ext, video
         playback_only = false,
         capture_stdout = true,
         capture_stderr = true,
-        args = {
-            paths.helper_exe,
-            "--translate",
-            "--config", paths.config_path,
-            "--input", input_sub,
-            "--output", output_sub,
-            "--title", video_title,
-            "--dict-dir", paths.dict_dir,
+        args = build_translate_args(input_sub, output_sub, video_title, {
             "--progress-file", progress_file,
-        },
+        }),
     }, function(success, res, err)
         if cleanup_input and input_sub then
             os.remove(input_sub)
@@ -620,9 +571,9 @@ local function launch_dual_stage(paths, input_sub, output_sub, source_ext, video
             if line == "NEED_CONFIG" then
                 need_config = true
             elseif line:sub(1, 5) == "DONE\t" then
-                done_path = trim(line:sub(6))
+                done_path = common.trim(line:sub(6))
             elseif line:sub(1, 6) == "ERROR\t" then
-                err_text = trim(line:sub(7))
+                err_text = common.trim(line:sub(7))
             elseif line:find("本地词库", 1, true) then
                 used_local_dict = true
             end
@@ -630,11 +581,8 @@ local function launch_dual_stage(paths, input_sub, output_sub, source_ext, video
 
         if need_config then
             cleanup_temp_files()
-            if not state.need_config_prompted then
-                state.need_config_prompted = true
-                show_osd("请先在设置中填写 API Key（简繁中文互转无需 API）", 5)
-                open_settings()
-            end
+            show_osd("请先在设置中填写 API Key（简繁中文互转无需 API）", 5)
+            open_settings()
             return
         end
 
@@ -647,19 +595,17 @@ local function launch_dual_stage(paths, input_sub, output_sub, source_ext, video
                 done_path,
                 title,
                 { preview_output, output_sub, done_path },
-                paths.cache_dir
+                PATHS.cache_dir
             )
             cleanup_temp_files()
-            if used_local_dict then
-                show_osd("本地 OpenCC 简繁转换完成，已自动加载字幕", 4)
-            else
-                show_osd("完整 AI 字幕翻译完成，已无缝切换", 4)
-            end
+            show_osd(used_local_dict
+                and "本地 OpenCC 简繁转换完成，已自动加载字幕"
+                or "完整 AI 字幕翻译完成，已无缝切换", 4)
             return
         end
 
         cleanup_temp_files()
-        local reason = err_text or trim(res.stderr or "")
+        local reason = err_text or common.trim(res.stderr or "")
         if reason == "" then
             reason = "退出码 " .. tostring(res.status)
         end
@@ -703,21 +649,18 @@ local function start_translate(explicit_sid_str, force_str)
         end
     end
 
-    local explicit_sid = tonumber(explicit_sid_str)
-    local track, terr = find_target_track(explicit_sid)
+    local track, terr = find_target_track(tonumber(explicit_sid_str))
     if not track then
         show_osd(terr or "未找到可翻译的字幕轨", 4)
         return
     end
 
-    local paths = get_paths()
-    local cfg = read_config(paths.config_path)
+    local cfg = read_config()
     local video_title = get_video_title()
     local target_lang = effective_target_lang(cfg)
 
     local ext_path = track["external-filename"]
-    local is_local_ext = track.external and ext_path and ext_path ~= "" and
-        (ext_path:match("^[a-zA-Z][a-zA-Z0-9+%-%.]*://") == nil)
+    local is_local_ext = track.external and ext_path and ext_path ~= "" and not common.is_url(ext_path)
 
     if is_local_ext then
         local ext = ext_path:match("(%.[^%.\\/]+)$")
@@ -725,8 +668,8 @@ local function start_translate(explicit_sid_str, force_str)
         if ext ~= ".ass" and ext ~= ".ssa" and ext ~= ".vtt" and ext ~= ".srt" then
             ext = ".srt"
         end
-        local output_sub = compute_output_path(paths, cfg, ext, track.id)
-        launch_dual_stage(paths, ext_path, output_sub, ext, video_title, target_lang, false)
+        local output_sub = compute_output_path(cfg, ext, track.id)
+        launch_dual_stage(ext_path, output_sub, ext, video_title, target_lang, false)
         return
     end
 
@@ -734,10 +677,10 @@ local function start_translate(explicit_sid_str, force_str)
     set_busy(true, "提取字幕中...")
     show_osd("正在提取内封字幕...", 4)
     local temp_export = utils.join_path(
-        paths.temp_root,
+        PATHS.temp_root,
         string.format("mpv-ai-sub-export-%s-%d.ass", fnv1a_hex(tostring(os.time()) .. video_title), track.id)
     )
-    local output_sub = compute_output_path(paths, cfg, ".ass", track.id)
+    local output_sub = compute_output_path(cfg, ".ass", track.id)
 
     mp.command_native_async({ "export-subtitle", tostring(track.id), temp_export }, function(ok, _, e)
         if not ok then
@@ -746,7 +689,7 @@ local function start_translate(explicit_sid_str, force_str)
             show_osd("提取内封字幕失败: " .. tostring(e or "该轨道不支持导出"), 5)
             return
         end
-        launch_dual_stage(paths, temp_export, output_sub, ".ass", video_title, target_lang, true)
+        launch_dual_stage(temp_export, output_sub, ".ass", video_title, target_lang, true)
     end)
 end
 
@@ -756,34 +699,23 @@ open_settings = function()
         return
     end
 
-    local paths = get_paths()
-    local tracks = collect_text_sub_tracks()
     local simple_tracks = {}
-    for _, item in ipairs(tracks) do
+    for _, item in ipairs(collect_text_sub_tracks()) do
         simple_tracks[#simple_tracks + 1] = {
             id = item.id,
             label = item.label,
         }
     end
 
-    local tracks_file = utils.join_path(paths.temp_root, "mpv-ai-sub-tracks.json")
-    local tf = io.open(tracks_file, "wb")
-    if tf then
-        tf:write(utils.format_json(simple_tracks) or "[]")
-        tf:close()
-    end
+    local tracks_file = utils.join_path(PATHS.temp_root, "mpv-ai-sub-tracks.json")
+    common.write_json(tracks_file, simple_tracks)
 
-    local args = {
-        paths.helper_exe,
+    local args = common.append_owner_hwnd({
+        PATHS.helper_exe,
         "--gui",
-        "--config", paths.config_path,
+        "--config", PATHS.config_path,
         "--tracks", tracks_file,
-    }
-    local wid = mp.get_property_number("window-id")
-    if wid and wid > 0 then
-        args[#args + 1] = "--owner-hwnd"
-        args[#args + 1] = string.format("%.0f", wid)
-    end
+    })
 
     state.gui_open = true
     mp.command_native_async({
@@ -817,24 +749,14 @@ open_settings = function()
 end
 
 -- Initialize shared user-data properties for select.lua & context menu
-do
-    local init_paths = get_paths()
-    mp.set_property_bool("user-data/ai-sub/busy", false)
-    mp.set_property("user-data/ai-sub/status", "")
-    mp.set_property_number("user-data/ai-sub/active-sid", 0)
-    mp.set_property("user-data/ai-sub/active-path", "")
-    mp.set_property("user-data/ai-sub/cache-dir", init_paths.cache_dir or "")
-end
+set_busy(false, "")
+set_active_ai_sub(0, "")
+mp.set_property("user-data/ai-sub/cache-dir", PATHS.cache_dir or "")
 
 mp.register_event("seek", monitor_translation)
 mp.register_event("end-file", function()
     state.job_id = state.job_id + 1
-    state.full_done = true
-    state.preview_disabled = true
-    state.preview_busy = false
-    state.preview_sid = nil
-    state.full_sid = nil
-    state.active_job = nil
+    reset_job_state(true)
     set_active_ai_sub(0, "")
     stop_monitor_timer()
     cleanup_temp_files()

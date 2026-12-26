@@ -14,36 +14,16 @@
  *       -lcomdlg32 -lole32 -lshell32 -luser32 -luuid
  */
 
-#ifndef UNICODE
-#define UNICODE
-#endif
-#ifndef _UNICODE
-#define _UNICODE
-#endif
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef _WIN32_WINNT
-#define _WIN32_WINNT 0x0601
-#endif
 #ifndef COBJMACROS
 #define COBJMACROS
 #endif
 
-#include <windows.h>
+#include "win32_common.h"
 #include <objbase.h>
 #include <shobjidl.h>
 #include <shlobj.h>
 #include <commdlg.h>
 #include <shellapi.h>
-#include <stdint.h>
-#include <stdlib.h>
-#include <wchar.h>
-
-typedef HANDLE MpvDpiAwarenessContext;
-typedef BOOL (WINAPI *PFN_SetProcessDpiAwarenessContext)(MpvDpiAwarenessContext value);
-typedef HRESULT (WINAPI *PFN_SetProcessDpiAwareness)(int value);
-typedef BOOL (WINAPI *PFN_SetProcessDPIAware)(void);
 
 /* Pure-ASCII Unicode escapes keep strings immune to source/compiler codepage issues. */
 static const wchar_t kTitleFiles[] =
@@ -66,60 +46,6 @@ static const wchar_t kFileFilterMultiSz[] =
     MPV_MEDIA_EXTS L"\0"
     L"\u6240\u6709\u6587\u4EF6 (*.*)\0"
     L"*.*\0";
-
-static void enable_dpi_awareness(void) {
-    HMODULE user32 = GetModuleHandleW(L"user32.dll");
-    HMODULE shcore;
-
-    if (user32) {
-        PFN_SetProcessDpiAwarenessContext pSetCtx =
-            (PFN_SetProcessDpiAwarenessContext)(void *)GetProcAddress(
-                user32, "SetProcessDpiAwarenessContext");
-        if (pSetCtx) {
-            /* DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4 */
-            if (pSetCtx((MpvDpiAwarenessContext)(INT_PTR)-4))
-                return;
-            /* Fallback: DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE = -3 (Win10 1607) */
-            if (pSetCtx((MpvDpiAwarenessContext)(INT_PTR)-3))
-                return;
-        }
-    }
-
-    shcore = LoadLibraryW(L"shcore.dll");
-    if (shcore) {
-        PFN_SetProcessDpiAwareness pSetAw =
-            (PFN_SetProcessDpiAwareness)(void *)GetProcAddress(
-                shcore, "SetProcessDpiAwareness");
-        if (pSetAw) {
-            /* PROCESS_PER_MONITOR_DPI_AWARE = 2 (Win8.1+) */
-            HRESULT hr = pSetAw(2);
-            if (SUCCEEDED(hr) || hr == E_ACCESSDENIED) {
-                FreeLibrary(shcore);
-                return;
-            }
-        }
-        FreeLibrary(shcore);
-    }
-
-    if (user32) {
-        PFN_SetProcessDPIAware pSetAware =
-            (PFN_SetProcessDPIAware)(void *)GetProcAddress(
-                user32, "SetProcessDPIAware");
-        if (pSetAware)
-            pSetAware();
-    }
-}
-
-static int write_all(HANDLE h, const char *buf, DWORD len) {
-    DWORD total = 0;
-    while (total < len) {
-        DWORD written = 0;
-        if (!WriteFile(h, buf + total, len - total, &written, NULL) || written == 0)
-            return 0;
-        total += written;
-    }
-    return 1;
-}
 
 static int print_utf8_line(const wchar_t *wstr) {
     HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
@@ -149,7 +75,7 @@ static int print_utf8_line(const wchar_t *wstr) {
 
     /* Replace terminating NUL with LF so path and newline are written together. */
     utf8[needed - 1] = '\n';
-    ok = write_all(hOut, utf8, (DWORD)needed);
+    ok = win32_write_all(hOut, utf8, (DWORD)needed) ? 1 : 0;
     free(utf8);
     return ok;
 }
@@ -188,18 +114,6 @@ static wchar_t *normalize_existing_dir(const wchar_t *raw) {
         return NULL;
     }
     return copy;
-}
-
-static int ascii_ieq_w(const wchar_t *a, const wchar_t *b) {
-    while (*a && *b) {
-        wchar_t ca = (*a >= L'A' && *a <= L'Z') ? (wchar_t)(*a + (L'a' - L'A')) : *a;
-        wchar_t cb = (*b >= L'A' && *b <= L'Z') ? (wchar_t)(*b + (L'a' - L'A')) : *b;
-        if (ca != cb)
-            return 0;
-        a++;
-        b++;
-    }
-    return *a == *b;
 }
 
 static POINT get_dialog_anchor(void) {
@@ -489,7 +403,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
     (void)lpCmdLine;
     (void)nCmdShow;
 
-    enable_dpi_awareness();
+    win32_enable_dpi_awareness();
 
     argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (!argv || argc < 2) {
@@ -498,9 +412,9 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
         return 2;
     }
 
-    if (ascii_ieq_w(argv[1], L"files")) {
+    if (_wcsicmp(argv[1], L"files") == 0) {
         pick_folder = 0;
-    } else if (ascii_ieq_w(argv[1], L"folder")) {
+    } else if (_wcsicmp(argv[1], L"folder") == 0) {
         pick_folder = 1;
     } else {
         LocalFree(argv);
@@ -508,13 +422,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
     }
 
     for (i = 2; i < argc; i++) {
-        if (ascii_ieq_w(argv[i], L"--owner-hwnd") && i + 1 < argc) {
-            unsigned long long val = _wcstoui64(argv[++i], NULL, 10);
-            if (val != 0) {
-                HWND candidate = (HWND)(uintptr_t)val;
-                if (IsWindow(candidate))
-                    external_owner = candidate;
-            }
+        if (_wcsicmp(argv[i], L"--owner-hwnd") == 0 && i + 1 < argc) {
+            external_owner = win32_parse_owner_hwnd(argv[++i]);
         } else if (!init_dir && argv[i][0] != L'\0') {
             init_dir = normalize_existing_dir(argv[i]);
         }
@@ -524,7 +433,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
     com_hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     com_init = SUCCEEDED(com_hr);
 
-    if (external_owner && IsWindow(external_owner)) {
+    if (external_owner) {
         owner = external_owner;
     } else {
         own_dummy = create_owner_window(hInstance);

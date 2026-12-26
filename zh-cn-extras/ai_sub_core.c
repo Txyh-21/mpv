@@ -201,7 +201,7 @@ static bool parse_hex4(const char *p, uint32_t *out)
 
 /* Parse a JSON string starting at *pp (which must point to '"').
  * Advances *pp past the closing '"'. */
-static bool json_parse_string(const char **pp, StrBuf *out)
+bool ai_json_parse_string(const char **pp, StrBuf *out)
 {
     const char *p = *pp;
     if (*p != '"')
@@ -253,7 +253,7 @@ static bool json_parse_string(const char **pp, StrBuf *out)
 }
 
 /* Find `"key":` in JSON text (skipping inside strings so values don't false-match). */
-static const char *json_find_key(const char *json, const char *key)
+const char *ai_json_find_key(const char *json, const char *key)
 {
     if (!json || !key)
         return NULL;
@@ -290,13 +290,13 @@ static const char *json_find_key(const char *json, const char *key)
 
 static bool json_get_string_field(const char *json, const char *key, char *dst, size_t dst_size)
 {
-    const char *val = json_find_key(json, key);
+    const char *val = ai_json_find_key(json, key);
     if (!val || *val != '"')
         return false;
     StrBuf sb;
     sb_init(&sb);
     const char *p = val;
-    bool ok = json_parse_string(&p, &sb);
+    bool ok = ai_json_parse_string(&p, &sb);
     if (ok && dst && dst_size > 0) {
         size_t n = sb.len < dst_size - 1 ? sb.len : dst_size - 1;
         if (n > 0) memcpy(dst, sb.data, n);
@@ -308,7 +308,7 @@ static bool json_get_string_field(const char *json, const char *key, char *dst, 
 
 static bool json_get_bool_field(const char *json, const char *key, bool *out)
 {
-    const char *val = json_find_key(json, key);
+    const char *val = ai_json_find_key(json, key);
     if (!val)
         return false;
     if (strncmp(val, "true", 4) == 0) {
@@ -671,7 +671,6 @@ static bool parse_srt_or_vtt_doc(const char *text, bool is_vtt, SubDoc *out)
             break;
 
         /* Read a cue block until blank line */
-        const char *block_start = p;
         const char *ts_line = NULL;
         size_t ts_len = 0;
         StrBuf body;
@@ -714,7 +713,6 @@ static bool parse_srt_or_vtt_doc(const char *text, bool is_vtt, SubDoc *out)
 
             p = eol ? eol + 1 : p + len;
         }
-        (void)block_start;
 
         if (ts_line && body.len > 0 && !is_whitespace_only_str(body.data)) {
             char *ts = xstrdup_n(ts_line, ts_len);
@@ -1235,10 +1233,10 @@ bool ai_sub_build_request_json(const SubDoc *doc,
         size_t ctx_start = start_idx > context_count ? start_idx - context_count : 0;
         sb_append_str(&user_prompt, "以下是前文已翻译的上下文（仅供参考，请勿重复输出这些编号）：\n");
         for (size_t i = ctx_start; i < start_idx; i++) {
+            const char *t = doc->entries[i].trans_text ? doc->entries[i].trans_text : doc->entries[i].orig_text;
             char num[32];
             snprintf(num, sizeof(num), "[%d] ", doc->entries[i].id);
             sb_append_str(&user_prompt, num);
-            const char *t = doc->entries[i].trans_text ? doc->entries[i].trans_text : doc->entries[i].orig_text;
             for (const char *q = t; *q; q++) {
                 if (*q == '\n') sb_append_str(&user_prompt, "\\n");
                 else if (*q != '\r') sb_append_char(&user_prompt, *q);
@@ -1300,6 +1298,15 @@ static char *unescape_literal_newlines(const char *s, size_t len)
     return sb.data ? sb.data : xstrdup("");
 }
 
+static bool commit_numbered_entry(SubDoc *doc, int id, const StrBuf *val)
+{
+    if (id < 1 || (size_t)id > doc->count || !val || val->len == 0)
+        return false;
+    free(doc->entries[id - 1].trans_text);
+    doc->entries[id - 1].trans_text = unescape_literal_newlines(val->data, val->len);
+    return true;
+}
+
 size_t ai_sub_apply_numbered_translations(SubDoc *doc, const char *ai_text)
 {
     if (!doc || !ai_text)
@@ -1351,11 +1358,8 @@ size_t ai_sub_apply_numbered_translations(SubDoc *doc, const char *ai_text)
         }
 
         if (after_bracket && parsed_id >= 1 && (size_t)parsed_id <= doc->count) {
-            if (cur_id >= 1 && (size_t)cur_id <= doc->count && cur_val.len > 0) {
-                free(doc->entries[cur_id - 1].trans_text);
-                doc->entries[cur_id - 1].trans_text = unescape_literal_newlines(cur_val.data, cur_val.len);
+            if (commit_numbered_entry(doc, cur_id, &cur_val))
                 applied++;
-            }
             cur_id = parsed_id;
             cur_val.len = 0;
             if (cur_val.data) cur_val.data[0] = '\0';
@@ -1370,14 +1374,20 @@ size_t ai_sub_apply_numbered_translations(SubDoc *doc, const char *ai_text)
         p = eol ? eol + 1 : p + len;
     }
 
-    if (cur_id >= 1 && (size_t)cur_id <= doc->count && cur_val.len > 0) {
-        free(doc->entries[cur_id - 1].trans_text);
-        doc->entries[cur_id - 1].trans_text = unescape_literal_newlines(cur_val.data, cur_val.len);
+    if (commit_numbered_entry(doc, cur_id, &cur_val))
         applied++;
-    }
 
     sb_free(&cur_val);
     return applied;
+}
+
+static void extract_finish_reason(const char *json, char *finish_reason, size_t fr_size)
+{
+    if (!finish_reason || fr_size == 0)
+        return;
+    char fr[64] = {0};
+    if (json_get_string_field(json, "finish_reason", fr, sizeof(fr)) && fr[0])
+        snprintf(finish_reason, fr_size, "%s", fr);
 }
 
 bool ai_sub_parse_sse_chunk(const char *json_line, StrBuf *delta_out,
@@ -1394,22 +1404,17 @@ bool ai_sub_parse_sse_chunk(const char *json_line, StrBuf *delta_out,
     if (strncmp(p, "[DONE]", 6) == 0)
         return false;
 
-    if (finish_reason && fr_size > 0) {
-        char fr[64] = {0};
-        if (json_get_string_field(p, "finish_reason", fr, sizeof(fr)) && fr[0]) {
-            snprintf(finish_reason, fr_size, "%s", fr);
-        }
-    }
+    extract_finish_reason(p, finish_reason, fr_size);
 
-    const char *delta = json_find_key(p, "delta");
+    const char *delta = ai_json_find_key(p, "delta");
     if (!delta)
         return false;
-    const char *content = json_find_key(delta, "content");
+    const char *content = ai_json_find_key(delta, "content");
     if (!content || *content != '"')
         return false;
 
     const char *cp = content;
-    return json_parse_string(&cp, delta_out);
+    return ai_json_parse_string(&cp, delta_out);
 }
 
 bool ai_sub_parse_chat_response(const char *json_body, StrBuf *content_out,
@@ -1417,18 +1422,13 @@ bool ai_sub_parse_chat_response(const char *json_body, StrBuf *content_out,
 {
     if (!json_body)
         return false;
-    if (finish_reason && fr_size > 0) {
-        char fr[64] = {0};
-        if (json_get_string_field(json_body, "finish_reason", fr, sizeof(fr)) && fr[0]) {
-            snprintf(finish_reason, fr_size, "%s", fr);
-        }
-    }
-    const char *msg = json_find_key(json_body, "message");
-    const char *content = msg ? json_find_key(msg, "content") : json_find_key(json_body, "content");
+    extract_finish_reason(json_body, finish_reason, fr_size);
+    const char *msg = ai_json_find_key(json_body, "message");
+    const char *content = msg ? ai_json_find_key(msg, "content") : ai_json_find_key(json_body, "content");
     if (!content || *content != '"')
         return false;
     const char *cp = content;
-    return json_parse_string(&cp, content_out);
+    return ai_json_parse_string(&cp, content_out);
 }
 
 size_t ai_sub_first_missing_index(const SubDoc *doc)

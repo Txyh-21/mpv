@@ -4,87 +4,14 @@
     [string]$Repo = "Txyh-21/mpv",
     [int]$MpvPid = 0,
     [string]$UseProxy = "0",
-    [string]$ProxyUrl = "",
-    [switch]$Gui,
-    [switch]$CheckOnly
+    [string]$ProxyUrl = ""
 )
 
 $ErrorActionPreference = "Stop"
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
-$ConfigPath = Join-Path $InstallDir "portable_config\script-opts\updater.conf"
 $LocalVerFile = Join-Path $InstallDir "version.txt"
-
-function Enable-HighDpi {
-    try {
-        $dynAsm = New-Object System.Reflection.AssemblyName("MpvUpdaterDpiAsm")
-        $asmBuilder = [AppDomain]::CurrentDomain.DefineDynamicAssembly($dynAsm, [System.Reflection.Emit.AssemblyBuilderAccess]::Run)
-        $modBuilder = $asmBuilder.DefineDynamicModule("MpvUpdaterDpiMod")
-        $typeAttrs = [System.Reflection.TypeAttributes]::Public -bor [System.Reflection.TypeAttributes]::Abstract -bor [System.Reflection.TypeAttributes]::Sealed
-        $typeBuilder = $modBuilder.DefineType("MpvUpdaterDpi", $typeAttrs)
-        $methodAttrs = [System.Reflection.MethodAttributes]::Public -bor [System.Reflection.MethodAttributes]::Static -bor [System.Reflection.MethodAttributes]::PinvokeImpl
-        $m1 = $typeBuilder.DefinePInvokeMethod(
-            "SetProcessDpiAwarenessContext", "user32.dll", $methodAttrs,
-            [System.Reflection.CallingConventions]::Standard,
-            [bool], @([IntPtr]),
-            [System.Runtime.InteropServices.CallingConvention]::Winapi,
-            [System.Runtime.InteropServices.CharSet]::Auto
-        )
-        $m1.SetImplementationFlags([System.Reflection.MethodImplAttributes]::PreserveSig)
-        $m2 = $typeBuilder.DefinePInvokeMethod(
-            "SetProcessDPIAware", "user32.dll", $methodAttrs,
-            [System.Reflection.CallingConventions]::Standard,
-            [bool], @(),
-            [System.Runtime.InteropServices.CallingConvention]::Winapi,
-            [System.Runtime.InteropServices.CharSet]::Auto
-        )
-        $m2.SetImplementationFlags([System.Reflection.MethodImplAttributes]::PreserveSig)
-        $dpiType = $typeBuilder.CreateType()
-        try {
-            if ($dpiType::SetProcessDpiAwarenessContext([IntPtr](-4))) { return }
-        } catch {}
-        try {
-            $null = $dpiType::SetProcessDPIAware()
-        } catch {}
-    } catch {}
-}
-
-function Read-UpdaterConfig {
-    $cfg = @{
-        auto_check = "yes"
-        check_interval_hours = "24"
-        use_proxy = "no"
-        proxy_url = ""
-    }
-    if (Test-Path $ConfigPath) {
-        foreach ($line in (Get-Content -Path $ConfigPath -Encoding UTF8)) {
-            $trimmed = $line.Trim()
-            if ($trimmed -eq "" -or $trimmed.StartsWith("#")) { continue }
-            if ($trimmed -match "^([^=\s]+)\s*=\s*(.*)$") {
-                $cfg[$Matches[1].Trim()] = $Matches[2].Trim()
-            }
-        }
-    }
-    return $cfg
-}
-
-function Save-UpdaterConfig([hashtable]$cfg) {
-    $dir = Split-Path -Path $ConfigPath -Parent
-    if (-not (Test-Path $dir)) {
-        New-Item -ItemType Directory -Path $dir -Force | Out-Null
-    }
-    $lines = @(
-        "# mpv 简体中文汉化版 自动更新配置",
-        "# 可在「右键 → 工具 → 检查更新...」窗口中直接切换代理并自动保存",
-        "",
-        "auto_check=$($cfg['auto_check'])",
-        "check_interval_hours=$($cfg['check_interval_hours'])",
-        "use_proxy=$($cfg['use_proxy'])",
-        "proxy_url=$($cfg['proxy_url'])"
-    )
-    [System.IO.File]::WriteAllLines($ConfigPath, $lines, (New-Object System.Text.UTF8Encoding($false)))
-}
 
 function Get-LocalVersion {
     if (Test-Path $LocalVerFile) {
@@ -132,7 +59,7 @@ function Get-RemoteFileSize([string]$url, [string[]]$curlProxyArgs) {
     return [int64]0
 }
 
-function Get-LatestRelease([bool]$enableProxy, [string]$customProxy, [bool]$includeSize = $true) {
+function Get-LatestRelease([bool]$enableProxy, [string]$customProxy) {
     $curlProxyArgs = Get-CurlProxyArgs $enableProxy $customProxy
 
     # 1. 优先通过网页跳转 /releases/latest 读取 Location 中的 tag（完全不消耗 60 次/小时的 GitHub API 限额）
@@ -149,12 +76,6 @@ function Get-LatestRelease([bool]$enableProxy, [string]$customProxy, [bool]$incl
 
         if ($redirectUrl -match '/releases/tag/([^/?#]+)') {
             $tag = [Uri]::UnescapeDataString($Matches[1])
-            if (-not $includeSize) {
-                return [PSCustomObject]@{
-                    tag_name = $tag
-                    assets = @()
-                }
-            }
             $zipName = "mpv-zh-CN-$tag-win64.zip"
             $zipUrl = "https://github.com/$Repo/releases/download/$tag/$zipName"
             $shaUrl = "https://github.com/$Repo/releases/download/$tag/SHA256SUMS.txt"
@@ -177,12 +98,8 @@ function Get-LatestRelease([bool]$enableProxy, [string]$customProxy, [bool]$incl
                     )
                 }
             }
-            # 若标准直链不存在（如旧版非标准 zip 命名），回退 API 获取资产列表，但已拿到 tag
+            # 若标准直链不存在（如旧版非标准 zip 命名），回退 API 获取资产列表
         }
-    }
-
-    if (-not $includeSize) {
-        throw "无法连接到 GitHub，请检查网络或切换「启用更新代理」后重试。"
     }
 
     # 2. 回退到 GitHub API，并单独识别 HTTP 403/429 频率超限
@@ -208,306 +125,6 @@ function Get-LatestRelease([bool]$enableProxy, [string]$customProxy, [bool]$incl
     } finally {
         Remove-Item -Path $tmpBody -Force -ErrorAction SilentlyContinue
     }
-}
-
-function Show-UpdateGui {
-    Enable-HighDpi
-    Add-Type -AssemblyName PresentationFramework
-    Add-Type -AssemblyName PresentationCore
-    Add-Type -AssemblyName WindowsBase
-
-    $cfg = Read-UpdaterConfig
-    $localVer = Get-LocalVersion
-    $initialProxy = ($cfg["use_proxy"] -eq "yes" -or $cfg["use_proxy"] -eq "true" -or $cfg["use_proxy"] -eq "1")
-
-    [xml]$xaml = @"
-<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="mpv 检查更新"
-        Width="350"
-        SizeToContent="Height"
-        WindowStartupLocation="CenterScreen"
-        ResizeMode="NoResize"
-        Topmost="True"
-        Background="#F3F3F3"
-        FontFamily="Microsoft YaHei UI"
-        FontSize="13"
-        UseLayoutRounding="True"
-        SnapsToDevicePixels="True"
-        TextOptions.TextFormattingMode="Display"
-        TextOptions.TextRenderingMode="ClearType">
-    <Window.Resources>
-        <Style x:Key="PrimaryButtonStyle" TargetType="Button">
-            <Setter Property="Background" Value="#0067C0"/>
-            <Setter Property="Foreground" Value="#FFFFFF"/>
-            <Setter Property="BorderBrush" Value="#0067C0"/>
-            <Setter Property="BorderThickness" Value="1"/>
-            <Setter Property="Padding" Value="16,6"/>
-            <Setter Property="MinWidth" Value="92"/>
-            <Setter Property="Height" Value="32"/>
-            <Setter Property="Cursor" Value="Hand"/>
-            <Setter Property="Template">
-                <Setter.Value>
-                    <ControlTemplate TargetType="Button">
-                        <Border x:Name="Bd"
-                                Background="{TemplateBinding Background}"
-                                BorderBrush="{TemplateBinding BorderBrush}"
-                                BorderThickness="{TemplateBinding BorderThickness}"
-                                CornerRadius="6">
-                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" Margin="{TemplateBinding Padding}"/>
-                        </Border>
-                        <ControlTemplate.Triggers>
-                            <Trigger Property="IsMouseOver" Value="True">
-                                <Setter TargetName="Bd" Property="Background" Value="#1975C5"/>
-                                <Setter TargetName="Bd" Property="BorderBrush" Value="#1975C5"/>
-                            </Trigger>
-                            <Trigger Property="IsPressed" Value="True">
-                                <Setter TargetName="Bd" Property="Background" Value="#005A9E"/>
-                                <Setter TargetName="Bd" Property="BorderBrush" Value="#005A9E"/>
-                            </Trigger>
-                            <Trigger Property="IsEnabled" Value="False">
-                                <Setter TargetName="Bd" Property="Background" Value="#CCCCCC"/>
-                                <Setter TargetName="Bd" Property="BorderBrush" Value="#CCCCCC"/>
-                                <Setter Property="Foreground" Value="#666666"/>
-                            </Trigger>
-                        </ControlTemplate.Triggers>
-                    </ControlTemplate>
-                </Setter.Value>
-            </Setter>
-        </Style>
-
-        <Style x:Key="SecondaryButtonStyle" TargetType="Button">
-            <Setter Property="Background" Value="#FFFFFF"/>
-            <Setter Property="Foreground" Value="#1F1F1F"/>
-            <Setter Property="BorderBrush" Value="#D6D6D6"/>
-            <Setter Property="BorderThickness" Value="1"/>
-            <Setter Property="Padding" Value="16,6"/>
-            <Setter Property="MinWidth" Value="78"/>
-            <Setter Property="Height" Value="32"/>
-            <Setter Property="Cursor" Value="Hand"/>
-            <Setter Property="Template">
-                <Setter.Value>
-                    <ControlTemplate TargetType="Button">
-                        <Border x:Name="Bd"
-                                Background="{TemplateBinding Background}"
-                                BorderBrush="{TemplateBinding BorderBrush}"
-                                BorderThickness="{TemplateBinding BorderThickness}"
-                                CornerRadius="6">
-                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" Margin="{TemplateBinding Padding}"/>
-                        </Border>
-                        <ControlTemplate.Triggers>
-                            <Trigger Property="IsMouseOver" Value="True">
-                                <Setter TargetName="Bd" Property="Background" Value="#F9F9F9"/>
-                                <Setter TargetName="Bd" Property="BorderBrush" Value="#BFBFBF"/>
-                            </Trigger>
-                            <Trigger Property="IsPressed" Value="True">
-                                <Setter TargetName="Bd" Property="Background" Value="#EDEDED"/>
-                                <Setter TargetName="Bd" Property="BorderBrush" Value="#B0B0B0"/>
-                            </Trigger>
-                            <Trigger Property="IsEnabled" Value="False">
-                                <Setter TargetName="Bd" Property="Background" Value="#F5F5F5"/>
-                                <Setter Property="Foreground" Value="#9E9E9E"/>
-                            </Trigger>
-                        </ControlTemplate.Triggers>
-                    </ControlTemplate>
-                </Setter.Value>
-            </Setter>
-        </Style>
-    </Window.Resources>
-
-    <StackPanel Margin="22,20,22,20">
-        <TextBlock Name="LblVer" Margin="0,0,0,14" Foreground="#1F1F1F" FontSize="13.5"/>
-        <CheckBox Name="ChkProxy" Content="启用更新代理" Margin="0,0,0,22" VerticalContentAlignment="Center" Foreground="#1F1F1F" Cursor="Hand"/>
-        <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
-            <Button Name="BtnCheck" Content="检查更新" Style="{StaticResource PrimaryButtonStyle}" Margin="0,0,10,0" IsDefault="True"/>
-            <Button Name="BtnClose" Content="关闭" Style="{StaticResource SecondaryButtonStyle}" IsCancel="True"/>
-        </StackPanel>
-    </StackPanel>
-</Window>
-"@
-
-    $reader = New-Object System.Xml.XmlNodeReader $xaml
-    $window = [Windows.Markup.XamlReader]::Load($reader)
-
-    $lblVer = $window.FindName("LblVer")
-    $chkProxy = $window.FindName("ChkProxy")
-    $btnCheck = $window.FindName("BtnCheck")
-    $btnClose = $window.FindName("BtnClose")
-
-    $lblVer.Text = "当前版本：$localVer"
-    $chkProxy.IsChecked = $initialProxy
-
-    $saveProxy = {
-        $cfg["use_proxy"] = if ($chkProxy.IsChecked) { "yes" } else { "no" }
-        Save-UpdaterConfig $cfg
-    }
-
-    $chkProxy.Add_Checked($saveProxy)
-    $chkProxy.Add_Unchecked($saveProxy)
-    $btnClose.Add_Click({ $window.Close() })
-
-    $script:checkState = @{
-        ps = $null
-        async = $null
-        timer = $null
-        useP = $false
-        customP = ""
-    }
-
-    $window.Add_Closed({
-        if ($script:checkState.timer) { $script:checkState.timer.Stop() }
-        if ($script:checkState.ps) {
-            try { $script:checkState.ps.Stop() } catch {}
-            try { $script:checkState.ps.Dispose() } catch {}
-        }
-    })
-
-    $btnCheck.Add_Click({
-        if ($script:checkState.ps) { return }
-        & $saveProxy
-        $btnCheck.IsEnabled = $false
-        $chkProxy.IsEnabled = $false
-        $btnCheck.Content = "检查中..."
-
-        $useP = [bool]$chkProxy.IsChecked
-        $customP = [string]$cfg["proxy_url"]
-        $curlProxyArgs = Get-CurlProxyArgs $useP $customP
-        $webUrl = "https://github.com/$Repo/releases/latest"
-
-        $ps = [powershell]::Create()
-        [void]$ps.AddScript({
-            param([string]$url, [string[]]$proxyArgs)
-            $webOut = & curl.exe -sS --max-time 15 @proxyArgs -o NUL -w "%{http_code}`n%{redirect_url}" -H "User-Agent: mpv-zh-CN-updater" $url 2>$null
-            if ($LASTEXITCODE -ne 0 -or -not $webOut) {
-                return @{ Ok = $false; Error = "无法连接到 GitHub，请检查网络或切换「启用更新代理」后重试。" }
-            }
-            $lines = @($webOut -split "`r?`n")
-            $httpCode = if ($lines.Count -ge 1) { $lines[0].Trim() } else { "" }
-            $redirectUrl = if ($lines.Count -ge 2) { $lines[1].Trim() } else { "" }
-            if ($httpCode -eq "403" -or $httpCode -eq "429") {
-                return @{ Ok = $false; Error = "请求频率超限（HTTP $httpCode），请稍后重试或切换代理节点。" }
-            }
-            if ($redirectUrl -match '/releases/tag/([^/?#]+)') {
-                return @{ Ok = $true; Tag = [Uri]::UnescapeDataString($Matches[1]) }
-            }
-            return @{ Ok = $false; Error = "获取最新版本信息失败（HTTP $httpCode），请检查网络或代理设置。" }
-        }).AddArgument($webUrl).AddArgument($curlProxyArgs)
-
-        $timer = New-Object System.Windows.Threading.DispatcherTimer
-        $timer.Interval = [TimeSpan]::FromMilliseconds(50)
-        $script:checkState.ps = $ps
-        $script:checkState.async = $ps.BeginInvoke()
-        $script:checkState.timer = $timer
-        $script:checkState.useP = $useP
-        $script:checkState.customP = $customP
-
-        $timer.Add_Tick({
-            $st = $script:checkState
-            if (-not $st.async -or -not $st.async.IsCompleted) { return }
-            $st.timer.Stop()
-            $psDone = $st.ps
-            $asyncDone = $st.async
-            $usePDone = $st.useP
-            $customPDone = $st.customP
-            $st.ps = $null
-            $st.async = $null
-            $st.timer = $null
-
-            try {
-                $res = $psDone.EndInvoke($asyncDone) | Select-Object -Last 1
-                if (-not $res -or -not $res.Ok) {
-                    $errMsg = if ($res -and $res.Error) { $res.Error } else { "未知错误" }
-                    [System.Windows.MessageBox]::Show(
-                        $window,
-                        "检查更新失败：`n$errMsg",
-                        "检查更新失败",
-                        [System.Windows.MessageBoxButton]::OK,
-                        [System.Windows.MessageBoxImage]::Warning
-                    ) | Out-Null
-                } else {
-                    $latestTag = [string]$res.Tag
-                    $localVerNow = Get-LocalVersion
-                    if ($localVerNow -eq $latestTag) {
-                        [System.Windows.MessageBox]::Show(
-                            $window,
-                            "当前已是最新版本 ($localVerNow)，无需更新。",
-                            "检查更新",
-                            [System.Windows.MessageBoxButton]::OK,
-                            [System.Windows.MessageBoxImage]::Information
-                        ) | Out-Null
-                    } else {
-                        $msgText = "检测到新版本：$latestTag`n当前版本：$localVerNow`n`n是否立即下载并更新？（将保留你的个人配置）"
-                        $answer = [System.Windows.MessageBox]::Show(
-                            $window,
-                            $msgText,
-                            "发现新版本",
-                            [System.Windows.MessageBoxButton]::YesNo,
-                            [System.Windows.MessageBoxImage]::Question
-                        )
-                        if ($answer -eq [System.Windows.MessageBoxResult]::Yes) {
-                            $useProxyArg = if ($usePDone) { "1" } else { "0" }
-                            $installArg = if ($InstallDir.EndsWith("\")) { "$InstallDir\" } else { $InstallDir }
-                            $argList = @(
-                                "-NoProfile",
-                                "-ExecutionPolicy", "Bypass",
-                                "-File", "`"$PSCommandPath`"",
-                                "-InstallDir", "`"$installArg`"",
-                                "-Repo", "`"$Repo`"",
-                                "-MpvPid", "$MpvPid",
-                                "-UseProxy", "$useProxyArg"
-                            )
-                            if (-not [string]::IsNullOrWhiteSpace($customPDone)) {
-                                $argList += @("-ProxyUrl", "`"$($customPDone.Trim())`"")
-                            }
-                            Start-Process -FilePath "powershell.exe" -ArgumentList ($argList -join " ")
-                            $window.Close()
-                            return
-                        }
-                    }
-                }
-            } catch {
-                [System.Windows.MessageBox]::Show(
-                    $window,
-                    "检查更新失败：`n$($_.Exception.Message)",
-                    "检查更新失败",
-                    [System.Windows.MessageBoxButton]::OK,
-                    [System.Windows.MessageBoxImage]::Warning
-                ) | Out-Null
-            } finally {
-                try { $psDone.Dispose() } catch {}
-                if ($window.IsLoaded) {
-                    $btnCheck.IsEnabled = $true
-                    $chkProxy.IsEnabled = $true
-                    $btnCheck.Content = "检查更新"
-                }
-            }
-        })
-        $timer.Start()
-    })
-
-    [void]$window.ShowDialog()
-}
-
-if ($CheckOnly) {
-    $enableProxy = ($UseProxy -eq "1" -or $UseProxy -eq "true" -or $UseProxy -eq "yes")
-    try {
-        $rel = Get-LatestRelease $enableProxy $ProxyUrl $false
-        Write-Output ("OK`t" + [string]$rel.tag_name)
-        exit 0
-    } catch {
-        $m = $_.Exception.Message
-        if ($m -match 'HTTP (403|429)') {
-            Write-Output ("RATELIMIT`t" + $Matches[1])
-            exit 2
-        }
-        Write-Output ("ERROR`t" + $m)
-        exit 1
-    }
-}
-
-if ($Gui) {
-    Show-UpdateGui
-    exit 0
 }
 
 Write-Host "==============================================" -ForegroundColor Cyan
@@ -680,7 +297,7 @@ try {
         }
     }
 
-    # 清理旧版本遗留的不必要文件（如 LICENSE、md 文档等）
+    # 清理旧版本遗留的不必要或已合并文件
     $obsoleteFiles = @(
         "LICENSE",
         "LICENSE.GPL",
@@ -688,7 +305,8 @@ try {
         "COPYING",
         "Copyright",
         "README.md",
-        "build-details.md"
+        "build-details.md",
+        "portable_config\scripts\modernz_persist.lua"
     )
     foreach ($obsolete in $obsoleteFiles) {
         $obsoletePath = Join-Path $InstallDir $obsolete

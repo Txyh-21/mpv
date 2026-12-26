@@ -422,15 +422,19 @@ exit:
 
 #define WATCH_LATER_EXPIRE_SECONDS (7.0 * 24.0 * 60.0 * 60.0)
 
-static bool watch_later_expired(const char *fname)
+static bool expire_watch_later_if_stale(struct MPContext *mpctx,
+                                        const char *fname, bool log_msg)
 {
     struct stat st;
     if (stat(fname, &st) != 0)
         return false;
     time_t now = time(NULL);
-    if (now == (time_t)-1)
+    if (now == (time_t)-1 || difftime(now, st.st_mtime) <= WATCH_LATER_EXPIRE_SECONDS)
         return false;
-    return difftime(now, st.st_mtime) > WATCH_LATER_EXPIRE_SECONDS;
+    if (log_msg)
+        MP_INFO(mpctx, "Saved playback position expired (> 7 days); starting from beginning.\n");
+    unlink(fname);
+    return true;
 }
 
 bool mp_load_playback_resume(struct MPContext *mpctx, const char *file)
@@ -445,9 +449,7 @@ bool mp_load_playback_resume(struct MPContext *mpctx, const char *file)
                 talloc_free(fname);
                 return resume;
             }
-        } else if (watch_later_expired(fname)) {
-            MP_INFO(mpctx, "Saved playback position expired (> 7 days); starting from beginning.\n");
-            unlink(fname);
+        } else if (expire_watch_later_if_stale(mpctx, fname, true)) {
             talloc_free(fname);
             return resume;
         }
@@ -476,11 +478,9 @@ struct playlist_entry *mp_check_playlist_resume(struct MPContext *mpctx,
     for (int n = 0; n < playlist->num_entries; n++) {
         struct playlist_entry *e = playlist->entries[n];
         char *conf = mp_get_playback_resume_config_filename(mpctx, e->filename);
-        bool exists = conf && mp_path_exists(conf);
-        if (exists && !mpctx->opts->position_check_mtime && watch_later_expired(conf)) {
-            unlink(conf);
-            exists = false;
-        }
+        bool exists = conf && mp_path_exists(conf) &&
+            (mpctx->opts->position_check_mtime ||
+             !expire_watch_later_if_stale(mpctx, conf, false));
         talloc_free(conf);
         if (exists)
             return e;

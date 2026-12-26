@@ -314,7 +314,7 @@ local function cancel_hold_timer()
     end
 end
 
-local function restore_hold_speed(show_notice)
+local function restore_hold_speed()
     cancel_hold_timer()
     if not hold_state.active then
         return
@@ -325,9 +325,6 @@ local function restore_hold_speed(show_notice)
         target = 1.0
     end
     mp.set_property_number("speed", target)
-    if show_notice then
-        mp.osd_message(string.format("恢复 %.2gx 播放", target), 0.8)
-    end
 end
 
 local function on_right_hold(info)
@@ -364,14 +361,13 @@ local function on_right_hold(info)
             hold_state.saved_speed = mp.get_property_number("speed", 1.0)
             hold_state.active = true
             mp.set_property_number("speed", hs)
-            mp.osd_message(string.format("⏩ %.1fx 倍速快进中...", hs), 30)
         end)
     elseif ev == "repeat" then
         -- 等待阈值或倍速快进中均不做重复 seek
         return
     elseif ev == "up" then
         if hold_state.active then
-            restore_hold_speed(true)
+            restore_hold_speed()
         else
             cancel_hold_timer()
             if not canceled then
@@ -388,16 +384,11 @@ mp.register_script_message("video-prefs/set-hold-speed", function(val)
     if not num or (num ~= 0 and (num < 1.25 or num > 8.0)) then
         return
     end
-    restore_hold_speed(false)
+    restore_hold_speed()
     global_prefs.hold_speed = round3(num)
     sync_pref_user_data()
     global_dirty = true
     flush_global_prefs()
-    if global_prefs.hold_speed == 0 then
-        mp.osd_message("长按右方向键倍速快进：已关闭", 2)
-    else
-        mp.osd_message(string.format("长按右方向键倍速快进：%.1fx", global_prefs.hold_speed), 2)
-    end
 end)
 
 -- 自动跳过片头 / 片尾章节（OP / ED）
@@ -498,14 +489,6 @@ local function skip_chapter_at(ch_idx, chapters, duration, is_auto)
     end
 
     mp.set_property_number("time-pos", target)
-    local label = kind == "op" and "片头" or (kind == "ed" and "片尾" or "当前章节")
-    local title = common.trim(chap.title or "")
-    local prefix = is_auto and "已自动跳过" or "已跳过"
-    if title ~= "" then
-        mp.osd_message(string.format("%s%s：%s", prefix, label, title), 2.5)
-    else
-        mp.osd_message(string.format("%s%s", prefix, label), 2.5)
-    end
     return true
 end
 
@@ -533,7 +516,6 @@ mp.register_script_message("video-prefs/toggle-auto-skip-oped", function()
     sync_pref_user_data()
     global_dirty = true
     flush_global_prefs()
-    mp.osd_message("自动跳过片头/片尾：" .. (global_prefs.auto_skip_oped and "已开启" or "已关闭"), 2)
     if global_prefs.auto_skip_oped then
         check_auto_skip_oped(nil)
     end
@@ -605,14 +587,7 @@ local function sync_modernz_state()
     mp.set_property_native("user-data/modernz/icon-theme", read_conf_value(content, "icon_theme") or "fluent")
 end
 
-local LAYOUT_NAMES = {
-    default = "默认",
-    compact = "紧凑 (Compact)",
-    mini = "迷你 (Mini)",
-    seekbar = "仅进度条 (Seekbar)",
-}
-
-local function apply_modernz_opt(opt_key, user_data_key, raw_val, msg_prefix, display_names)
+local function apply_modernz_opt(opt_key, user_data_key, raw_val)
     local val = common.trim(raw_val)
     if val == "" then
         return
@@ -620,15 +595,14 @@ local function apply_modernz_opt(opt_key, user_data_key, raw_val, msg_prefix, di
     mp.commandv("no-osd", "change-list", "script-opts", "append", "modernz-" .. opt_key .. "=" .. val)
     mp.set_property_native("user-data/modernz/" .. user_data_key, val)
     persist_conf_value(opt_key, val)
-    mp.osd_message(msg_prefix .. ((display_names and display_names[val]) or val), 2)
 end
 
 mp.register_script_message("modernz-ui/set-layout", function(layout)
-    apply_modernz_opt("layout", "layout", layout, "控制条布局已切换并保存：", LAYOUT_NAMES)
+    apply_modernz_opt("layout", "layout", layout)
 end)
 
 mp.register_script_message("modernz-ui/set-icon-theme", function(theme)
-    apply_modernz_opt("icon_theme", "icon-theme", theme, "控制条图标主题已切换并保存：")
+    apply_modernz_opt("icon_theme", "icon-theme", theme)
 end)
 
 -- 单实例模式运行时热启停（配合 osdep/main-fn-win.c 启动前无闪烁转发）
@@ -642,12 +616,10 @@ mp.register_script_message("video-prefs/toggle-single-instance", function()
         if cur_ipc == "" then
             mp.set_property("input-ipc-server", SINGLE_PIPE_NAME)
         end
-        mp.osd_message("单实例模式：已开启（双击新视频将复用当前窗口）", 2.5)
     else
         if cur_ipc == SINGLE_PIPE_NAME then
             mp.set_property("input-ipc-server", "")
         end
-        mp.osd_message("单实例模式：已关闭（允许同时打开多个窗口）", 2.5)
     end
 end)
 
@@ -690,7 +662,6 @@ mp.register_script_message("video-prefs/toggle-pause-on-minimize", function()
     sync_pref_user_data()
     global_dirty = true
     flush_global_prefs()
-    mp.osd_message("最小化时自动暂停：" .. (global_prefs.pause_on_minimize and "已开启" or "已关闭"), 2)
 end)
 
 local function on_file_loaded()
@@ -703,7 +674,7 @@ local function on_file_loaded()
 end
 
 local function on_end_file()
-    restore_hold_speed(false)
+    restore_hold_speed()
     minimize_auto_paused = false
     flush_sub_prefs()
     current_key = nil
@@ -711,7 +682,7 @@ local function on_end_file()
 end
 
 local function on_shutdown()
-    restore_hold_speed(false)
+    restore_hold_speed()
     flush_sub_prefs()
     flush_global_prefs()
 end
@@ -730,7 +701,7 @@ mp.observe_property("volume", "number", schedule_global_prefs_save)
 mp.observe_property("mute", "bool", schedule_global_prefs_save)
 mp.observe_property("pause", "bool", function(_, paused)
     if paused then
-        restore_hold_speed(false)
+        restore_hold_speed()
     else
         minimize_auto_paused = false
     end

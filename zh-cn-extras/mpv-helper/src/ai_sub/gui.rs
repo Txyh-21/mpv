@@ -30,17 +30,18 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
     ShowWindow, TranslateMessage, UnregisterClassW, BM_GETCHECK, BM_SETCHECK, BN_CLICKED,
     BS_AUTOCHECKBOX, BS_OWNERDRAW, CBN_SELCHANGE, CBS_AUTOHSCROLL, CBS_DROPDOWN, CBS_DROPDOWNLIST,
-    CB_ADDSTRING, CB_GETCURSEL, CB_RESETCONTENT, CB_SETCURSEL, ES_AUTOHSCROLL, ES_AUTOVSCROLL,
-    ES_MULTILINE, ES_PASSWORD, ES_WANTRETURN, GWLP_USERDATA, IDCANCEL, IDC_ARROW, MSG,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SW_HIDE, SW_SHOW, WM_APP, WM_CLOSE, WM_COMMAND,
-    WM_CREATE, WM_CTLCOLORBTN, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_NCDESTROY,
-    WM_SETFONT, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_EX_TOOLWINDOW,
-    WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    CB_ADDSTRING, CB_GETCURSEL, CB_RESETCONTENT, CB_SETCURSEL, EN_KILLFOCUS, EN_SETFOCUS,
+    ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_PASSWORD, ES_WANTRETURN, GWLP_USERDATA,
+    IDCANCEL, IDC_ARROW, MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SW_HIDE, SW_SHOW, WM_APP,
+    WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC,
+    WM_DESTROY, WM_DRAWITEM, WM_NCDESTROY, WM_SETFONT, WNDCLASSEXW, WS_CAPTION, WS_CHILD,
+    WS_EX_CLIENTEDGE, WS_EX_TOOLWINDOW, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    WS_VSCROLL,
 };
 
 use crate::win32::ui::{
     attach_hover_subclass, draw_rounded_button, CtrlState, OwnedGdi, CLR_BG, CLR_ERR, CLR_OK,
-    CLR_TEXT, CLR_TEXT_MUTED,
+    CLR_SEC_BG, CLR_SEC_TEXT_DIS, CLR_TEXT, CLR_TEXT_MUTED,
 };
 use crate::win32::{
     calc_centered_pos, dpi_scale, enable_dpi_awareness, enable_rounded_corners, from_wide_slice,
@@ -75,6 +76,9 @@ const IDC_EDT_GLOSSARY: i32 = 2021;
 const IDC_BTN_CLEAR_CACHE: i32 = 2022;
 
 const WM_APP_TEST_DONE: u32 = WM_APP + 10;
+
+const GLOSSARY_PLACEHOLDER: &str =
+    "示例（每行一条，留空则不启用）：\r\nFrieren = 芙莉莲\r\nHimmel = 辛美尔\r\n译文口语化自然，保留日文敬称";
 
 const PRESET_LANGS: &[&str] = &[
     "简体中文",
@@ -122,6 +126,7 @@ struct SettingsApp {
 
     dpi: Cell<u32>,
     bg_brush: OwnedGdi,
+    edit_bg_brush: OwnedGdi,
     fonts: RefCell<SettingsFonts>,
 
     hwnd: Cell<HWND>,
@@ -158,6 +163,7 @@ struct SettingsApp {
     st_clear_cache: CtrlState,
 
     key_visible: Cell<bool>,
+    glossary_placeholder: Cell<bool>,
     testing: Cell<bool>,
     test_color: Cell<COLORREF>,
     closing: Arc<AtomicBool>,
@@ -360,7 +366,11 @@ impl SettingsApp {
         let style_idx = SendMessageW(self.cmb_style.get(), CB_GETCURSEL, 0, 0);
         let profile_text = get_edit_string(self.cmb_profile.get());
         let (base_url, api_key, model, reasoning, use_proxy) = self.read_api_fields();
-        let glossary = get_edit_string_multiline(self.edt_glossary.get());
+        let glossary = if self.glossary_placeholder.get() {
+            String::new()
+        } else {
+            get_edit_string_multiline(self.edt_glossary.get())
+        };
         let save_next = SendMessageW(self.chk_save_next.get(), BM_GETCHECK, 0, 0) == 1;
         let keep_ass = SendMessageW(self.chk_keep_ass.get(), BM_GETCHECK, 0, 0) == 1;
         let trk_idx = SendMessageW(self.cmb_track.get(), CB_GETCURSEL, 0, 0) as isize;
@@ -794,7 +804,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             app.scale(rx),
             app.scale(y),
             app.scale(rw),
-            app.scale(54),
+            app.scale(62),
             hwnd,
             IDC_EDT_GLOSSARY as isize as _,
             hinst,
@@ -802,8 +812,14 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         );
         app.edt_glossary.set(edt_glossary);
         SendMessageW(edt_glossary, WM_SETFONT, f_small as WPARAM, 1);
-        SetWindowTextW(edt_glossary, to_wide(&to_crlf(&cfg_snapshot.glossary)).as_ptr());
-        y += 62;
+        if cfg_snapshot.glossary.trim().is_empty() {
+            app.glossary_placeholder.set(true);
+            SetWindowTextW(edt_glossary, to_wide(GLOSSARY_PLACEHOLDER).as_ptr());
+        } else {
+            app.glossary_placeholder.set(false);
+            SetWindowTextW(edt_glossary, to_wide(&to_crlf(&cfg_snapshot.glossary)).as_ptr());
+        }
+        y += 70;
 
         // Checkboxes
         app.chk_proxy.set(app.add_checkbox(
@@ -945,6 +961,15 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             );
             return app.bg_brush.as_brush() as LRESULT;
         }
+        WM_CTLCOLOREDIT => {
+            let ctl = lp as HWND;
+            if ctl == app.edt_glossary.get() && app.glossary_placeholder.get() {
+                let hdc = wp as HDC;
+                SetBkColor(hdc, CLR_SEC_BG);
+                SetTextColor(hdc, CLR_SEC_TEXT_DIS);
+                return app.edit_bg_brush.as_brush() as LRESULT;
+            }
+        }
         WM_DRAWITEM => {
             let dis = &*(lp as *const DRAWITEMSTRUCT);
             if dis.CtlType == ODT_BUTTON {
@@ -975,6 +1000,24 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         WM_COMMAND => {
             let id = (wp & 0xFFFF) as i32;
             let code = ((wp >> 16) & 0xFFFF) as u32;
+            if id == IDC_EDT_GLOSSARY && code == EN_SETFOCUS {
+                if app.glossary_placeholder.get() {
+                    app.glossary_placeholder.set(false);
+                    let edt = app.edt_glossary.get();
+                    SetWindowTextW(edt, to_wide("").as_ptr());
+                    InvalidateRect(edt, null(), 1);
+                }
+                return 0;
+            }
+            if id == IDC_EDT_GLOSSARY && code == EN_KILLFOCUS {
+                let edt = app.edt_glossary.get();
+                if get_edit_string_multiline(edt).is_empty() {
+                    app.glossary_placeholder.set(true);
+                    SetWindowTextW(edt, to_wide(GLOSSARY_PLACEHOLDER).as_ptr());
+                    InvalidateRect(edt, null(), 1);
+                }
+                return 0;
+            }
             if id == IDC_CMB_LANG && code == CBN_SELCHANGE {
                 app.update_custom_lang_enabled();
                 return 0;
@@ -1200,6 +1243,7 @@ pub fn run_gui(config_path: PathBuf, tracks_path: Option<&str>, owner_hwnd: HWND
         tracks,
         dpi: Cell::new(init_dpi),
         bg_brush: OwnedGdi::solid_brush(CLR_BG),
+        edit_bg_brush: OwnedGdi::solid_brush(CLR_SEC_BG),
         fonts: RefCell::new(SettingsFonts {
             ui: OwnedGdi::font(14, init_dpi),
             small: OwnedGdi::font(12, init_dpi),
@@ -1236,6 +1280,7 @@ pub fn run_gui(config_path: PathBuf, tracks_path: Option<&str>, owner_hwnd: HWND
         st_del_profile: CtrlState::default(),
         st_clear_cache: CtrlState::default(),
         key_visible: Cell::new(false),
+        glossary_placeholder: Cell::new(false),
         testing: Cell::new(false),
         test_color: Cell::new(CLR_TEXT_MUTED),
         closing: Arc::new(AtomicBool::new(false)),
@@ -1268,7 +1313,7 @@ pub fn run_gui(config_path: PathBuf, tracks_path: Option<&str>, owner_hwnd: HWND
             left: 0,
             top: 0,
             right: dpi_scale(544, init_dpi),
-            bottom: dpi_scale(600, init_dpi),
+            bottom: dpi_scale(608, init_dpi),
         };
         AdjustWindowRectEx(&mut rc, style, 0, ex_style);
         let win_w = rc.right - rc.left;

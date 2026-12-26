@@ -49,10 +49,20 @@ mod imp {
 
     const TITLE_FILES: &str = "选择要播放的视频或音频文件";
     const TITLE_FOLDER: &str = "选择要播放的文件夹";
+    const TITLE_SUBS: &str = "选择要加载的外挂字幕文件";
     const MEDIA_EXTS: &str =
         "*.mp4;*.mkv;*.avi;*.mov;*.wmv;*.flv;*.webm;*.m4v;*.ts;*.m2ts;\
          *.rmvb;*.mpg;*.mpeg;*.vob;*.3gp;*.mp3;*.flac;*.wav;*.aac;\
          *.m4a;*.ogg;*.opus;*.wma";
+    const SUB_EXTS: &str =
+        "*.ass;*.ssa;*.srt;*.vtt;*.sub;*.idx;*.sup;*.smi;*.sami;*.lrc;*.txt";
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum DialogMode {
+        Files,
+        Folder,
+        Subs,
+    }
 
     // Standard Windows Shell COM GUIDs (immutable since Windows Vista)
     const CLSID_FILE_OPEN_DIALOG: GUID = GUID::from_u128(0xdc1c5a9c_e88a_4dde_a5a1_60f82a20aef7);
@@ -166,7 +176,8 @@ mod imp {
     }
 
     /// Returns 0 on success/cancel, 1 on write error, -1 if IFileOpenDialog unavailable.
-    unsafe fn open_dialog_modern(owner: HWND, pick_folder: bool, init_dir: Option<&str>) -> i32 {
+    unsafe fn open_dialog_modern(owner: HWND, mode: DialogMode, init_dir: Option<&str>) -> i32 {
+        let pick_folder = mode == DialogMode::Folder;
         let mut raw_dlg: *mut c_void = null_mut();
         let hr = CoCreateInstance(
             &CLSID_FILE_OPEN_DIALOG,
@@ -201,18 +212,26 @@ mod imp {
 
         let set_title: extern "system" fn(*mut ComObj, *const u16) -> i32 =
             std::mem::transmute(*vtbl.add(17));
-        let title_w = to_wide(if pick_folder { TITLE_FOLDER } else { TITLE_FILES });
+        let title_w = to_wide(match mode {
+            DialogMode::Folder => TITLE_FOLDER,
+            DialogMode::Subs => TITLE_SUBS,
+            DialogMode::Files => TITLE_FILES,
+        });
         set_title(dlg.0, title_w.as_ptr());
 
         // Keep filter strings alive until after Show()
-        let name_media = to_wide("媒体文件");
-        let spec_media = to_wide(MEDIA_EXTS);
+        let (primary_name, primary_spec) = match mode {
+            DialogMode::Subs => ("字幕文件", SUB_EXTS),
+            _ => ("媒体文件", MEDIA_EXTS),
+        };
+        let name_primary = to_wide(primary_name);
+        let spec_primary = to_wide(primary_spec);
         let name_all = to_wide("所有文件 (*.*)");
         let spec_all = to_wide("*.*");
         let filters = [
             COMDLG_FILTERSPEC {
-                pszName: name_media.as_ptr(),
-                pszSpec: spec_media.as_ptr(),
+                pszName: name_primary.as_ptr(),
+                pszSpec: spec_primary.as_ptr(),
             },
             COMDLG_FILTERSPEC {
                 pszName: name_all.as_ptr(),
@@ -303,15 +322,19 @@ mod imp {
         }
     }
 
-    unsafe fn open_files_fallback(owner: HWND, init_dir: Option<&str>) -> i32 {
+    unsafe fn open_files_fallback(owner: HWND, mode: DialogMode, init_dir: Option<&str>) -> i32 {
         let mut buf = vec![0u16; 65536];
         let mut filter: Vec<u16> = Vec::new();
-        for part in ["媒体文件", MEDIA_EXTS, "所有文件 (*.*)", "*.*"] {
+        let (primary_name, primary_spec, title) = match mode {
+            DialogMode::Subs => ("字幕文件", SUB_EXTS, TITLE_SUBS),
+            _ => ("媒体文件", MEDIA_EXTS, TITLE_FILES),
+        };
+        for part in [primary_name, primary_spec, "所有文件 (*.*)", "*.*"] {
             filter.extend(part.encode_utf16());
             filter.push(0);
         }
         filter.push(0);
-        let title_w = to_wide(TITLE_FILES);
+        let title_w = to_wide(title);
         let init_w = init_dir.map(to_wide);
 
         let mut ofn: OPENFILENAMEW = std::mem::zeroed();
@@ -406,13 +429,17 @@ mod imp {
 
     pub fn run(args: &[String]) -> i32 {
         enable_dpi_awareness();
-        let Some(mode) = args.first() else {
+        let Some(mode_arg) = args.first() else {
             return 2;
         };
-        let pick_folder = if mode.eq_ignore_ascii_case("files") {
-            false
-        } else if mode.eq_ignore_ascii_case("folder") {
-            true
+        let mode = if mode_arg.eq_ignore_ascii_case("files") {
+            DialogMode::Files
+        } else if mode_arg.eq_ignore_ascii_case("folder") {
+            DialogMode::Folder
+        } else if mode_arg.eq_ignore_ascii_case("subs")
+            || mode_arg.eq_ignore_ascii_case("subtitles")
+        {
+            DialogMode::Subs
         } else {
             return 2;
         };
@@ -448,15 +475,18 @@ mod imp {
             };
 
             let mut rc = if com_init {
-                open_dialog_modern(owner, pick_folder, init_dir.as_deref())
+                open_dialog_modern(owner, mode, init_dir.as_deref())
             } else {
                 -1
             };
             if rc < 0 {
-                rc = if pick_folder {
-                    open_folder_fallback(owner, init_dir.as_deref(), com_init)
-                } else {
-                    open_files_fallback(owner, init_dir.as_deref())
+                rc = match mode {
+                    DialogMode::Folder => {
+                        open_folder_fallback(owner, init_dir.as_deref(), com_init)
+                    }
+                    DialogMode::Files | DialogMode::Subs => {
+                        open_files_fallback(owner, mode, init_dir.as_deref())
+                    }
                 };
             }
 

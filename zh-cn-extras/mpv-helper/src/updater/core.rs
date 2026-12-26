@@ -260,6 +260,113 @@ pub fn parse_sha256sums(text: &str, asset_name: &str) -> Option<String> {
     None
 }
 
+fn strip_markdown_inline(s: &str) -> String {
+    // Convert markdown links `[label](url)` -> `label`, then strip `**` and `` ` ``
+    let mut no_links = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(lb) = rest.find('[') {
+        no_links.push_str(&rest[..lb]);
+        let after_lb = &rest[lb + 1..];
+        if let Some(rb) = after_lb.find("](") {
+            let label = &after_lb[..rb];
+            let after_mid = &after_lb[rb + 2..];
+            if let Some(rp) = after_mid.find(')') {
+                no_links.push_str(label);
+                rest = &after_mid[rp + 1..];
+                continue;
+            }
+        }
+        no_links.push('[');
+        rest = after_lb;
+    }
+    no_links.push_str(rest);
+    no_links.replace("**", "").replace('`', "")
+}
+
+/// Formats GitHub Release Markdown body into a concise plain-text summary suitable for Win32 MessageBox.
+pub fn format_release_notes_summary(raw_md: &str, max_lines: usize, max_chars: usize) -> String {
+    let clean = raw_md.strip_prefix('\u{feff}').unwrap_or(raw_md);
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut total_chars = 0usize;
+    let mut truncated = false;
+
+    for raw_line in clean.lines() {
+        let trimmed_end = raw_line.trim_end();
+        let trimmed = trimmed_end.trim_start();
+        if trimmed.is_empty() {
+            continue;
+        }
+        // Skip redundant top-level changelog header (already titled in the dialog)
+        if trimmed.starts_with('#') {
+            let heading = trimmed.trim_start_matches('#').trim();
+            if heading.contains("本次更新")
+                || heading.eq_ignore_ascii_case("what's changed")
+                || heading.eq_ignore_ascii_case("changelog")
+            {
+                continue;
+            }
+            let plain = strip_markdown_inline(heading);
+            if plain.is_empty() {
+                continue;
+            }
+            if out_lines.len() >= max_lines {
+                truncated = true;
+                break;
+            }
+            let line = format!("【{plain}】");
+            let chars = line.chars().count();
+            if total_chars + chars > max_chars && !out_lines.is_empty() {
+                truncated = true;
+                break;
+            }
+            total_chars += chars + 1;
+            out_lines.push(line);
+            continue;
+        }
+
+        let indent = trimmed_end.len() - trimmed.len();
+        let formatted = if let Some(item) = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+        {
+            let plain = strip_markdown_inline(item.trim());
+            if indent >= 2 {
+                format!("  ◦ {plain}")
+            } else {
+                format!("• {plain}")
+            }
+        } else {
+            strip_markdown_inline(trimmed)
+        };
+        if formatted.is_empty() {
+            continue;
+        }
+        if out_lines.len() >= max_lines {
+            truncated = true;
+            break;
+        }
+        let chars = formatted.chars().count();
+        if total_chars + chars > max_chars {
+            if out_lines.is_empty() {
+                let clipped: String = formatted.chars().take(max_chars).collect();
+                out_lines.push(format!("{clipped}…"));
+            }
+            truncated = true;
+            break;
+        }
+        total_chars += chars + 1;
+        out_lines.push(formatted);
+    }
+
+    if out_lines.is_empty() {
+        return String::new();
+    }
+    if truncated {
+        out_lines.push("…（更多详情请查看 GitHub Releases）".into());
+    }
+    out_lines.join("\n")
+}
+
 /// Checks whether `install_dir` is writable before terminating running `mpv.exe`.
 pub fn check_install_dir_writable(install_dir: &Path) -> Result<(), String> {
     let probe = install_dir.join(format!(".mpv-update-probe-{}.tmp", std::process::id()));
@@ -543,5 +650,23 @@ mod tests {
         assert!(!install.join("portable_config/scripts/modernz_persist.lua").exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_format_release_notes_summary() {
+        let md = concat!(
+            "\u{feff}### 本次更新内容（v2.1.0）\n",
+            "- **新增功能**：支持 [外挂字幕](https://example.com) 加载与 `mpv-helper.exe`\n",
+            "  - 子项详情：保留配置\n",
+            "- **修复问题**：同步硬件解码项\n",
+        );
+        let summary = format_release_notes_summary(md, 10, 500);
+        assert!(!summary.contains("本次更新内容"));
+        assert!(summary.contains("• 新增功能：支持 外挂字幕 加载与 mpv-helper.exe"));
+        assert!(summary.contains("  ◦ 子项详情：保留配置"));
+        assert!(summary.contains("• 修复问题：同步硬件解码项"));
+
+        let short = format_release_notes_summary(md, 1, 500);
+        assert!(short.contains("更多详情"));
     }
 }

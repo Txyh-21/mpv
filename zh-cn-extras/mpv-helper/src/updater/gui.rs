@@ -47,8 +47,8 @@ use super::core::{
     sanitize_tag_for_dir, save_config, write_last_check_timestamp, UpdaterConfig,
 };
 use super::net::{
-    check_latest_tag, download_file_resumable, fetch_expected_sha256, resolve_release_assets,
-    verify_zip_sha256_against, CheckStatus,
+    check_latest_tag, download_file_resumable, fetch_expected_sha256, fetch_release_notes,
+    resolve_release_assets, verify_zip_sha256_against, CheckStatus,
 };
 
 const IDC_LBL_VER: i32 = 1001;
@@ -67,6 +67,11 @@ enum Mode {
     Idle,
     Checking,
     Installing,
+}
+
+struct CheckOutcome {
+    status: CheckStatus,
+    release_notes: Option<String>,
 }
 
 struct ProgressUpdate {
@@ -324,11 +329,23 @@ impl UpdaterApp {
 
         let hwnd_raw = self.hwnd.get() as usize;
         let repo = self.repo.clone();
+        let local_ver = read_local_version(&self.install_dir);
 
         thread::spawn(move || {
             let status = check_latest_tag(&repo, use_proxy, &proxy_url);
+            let release_notes = match &status {
+                CheckStatus::Ok { latest_tag }
+                    if latest_tag != &local_ver && !cancel.load(Ordering::Acquire) =>
+                {
+                    fetch_release_notes(&repo, latest_tag, use_proxy, &proxy_url)
+                }
+                _ => None,
+            };
             if !cancel.load(Ordering::Acquire) {
-                let boxed = Box::into_raw(Box::new(status));
+                let boxed = Box::into_raw(Box::new(CheckOutcome {
+                    status,
+                    release_notes,
+                }));
                 if PostMessageW(hwnd_raw as HWND, WM_APP_CHECK_DONE, 0, boxed as LPARAM) == 0 {
                     let _ = Box::from_raw(boxed);
                 }
@@ -407,12 +424,12 @@ impl UpdaterApp {
         }
     }
 
-    unsafe fn handle_check_done(&self, status: CheckStatus) {
+    unsafe fn handle_check_done(&self, outcome: CheckOutcome) {
         *self.cancel_flag.borrow_mut() = None;
         self.set_checking_ui(false);
 
         let hwnd = self.hwnd.get();
-        match status {
+        match outcome.status {
             CheckStatus::Ok { latest_tag } => {
                 write_last_check_timestamp(&self.install_dir);
                 let local_ver = read_local_version(&self.install_dir);
@@ -429,9 +446,14 @@ impl UpdaterApp {
                         MB_OK | MB_ICONINFORMATION,
                     );
                 } else {
-                    let prompt = format!(
-                        "检测到新版本：{latest_tag}\n当前版本：{local_ver}\n\n是否立即下载并更新？（将保留你的个人配置，支持断点续传）"
-                    );
+                    let prompt = match outcome.release_notes {
+                        Some(notes) => format!(
+                            "检测到新版本：{latest_tag}\n当前版本：{local_ver}\n\n更新内容：\n{notes}\n\n是否立即下载并更新？（将保留你的个人配置，支持断点续传）"
+                        ),
+                        None => format!(
+                            "检测到新版本：{latest_tag}\n当前版本：{local_ver}\n\n是否立即下载并更新？（将保留你的个人配置，支持断点续传）"
+                        ),
+                    };
                     if msg_box(hwnd, &prompt, "发现新版本", MB_YESNO | MB_ICONQUESTION) == IDYES {
                         self.start_install(latest_tag);
                     }
@@ -911,8 +933,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             if lp == 0 {
                 return 0;
             }
-            let status = *Box::from_raw(lp as *mut CheckStatus);
-            app.handle_check_done(status);
+            let outcome = *Box::from_raw(lp as *mut CheckOutcome);
+            app.handle_check_done(outcome);
             return 0;
         }
         WM_APP_PROGRESS => {

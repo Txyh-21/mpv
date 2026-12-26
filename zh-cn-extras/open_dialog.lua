@@ -1,7 +1,9 @@
 --[[
-Windows 原生高清「打开文件 / 打开文件夹」对话框脚本 (open_dialog.lua)
+Windows 原生高清文件/文件夹/字幕选择与资源管理器工具脚本 (open_dialog.lua)
 - 调用同目录下的原生轻量 Win32 助手 mpv-helper.exe dialog（毫秒级弹出、Per-Monitor V2 高 DPI、无任务栏多余图标）
 - 打开文件支持多选，自动加入播放列表并播放；打开文件夹直接将该文件夹载入播放列表
+- 加载外挂字幕支持多选，自动选中首个加载的字幕
+- 支持「在资源管理器中显示当前文件」与「打开配置目录」
 ]]
 
 local mp = require "mp"
@@ -13,12 +15,31 @@ local common = require "zh_common"
 
 local HELPER_EXE = utils.join_path(common.get_exe_dir(), "mpv-helper.exe")
 
-local function get_initial_dir()
-    local path = mp.get_property("path")
-    if not path or path == "" or common.is_url(path) then
+local function to_win_path(path)
+    if not path or path == "" then
         return ""
     end
+    local p = path:gsub("/", "\\")
+    if p:match("^[A-Za-z]:$") then
+        p = p .. "\\"
+    end
+    return p
+end
+
+local function get_current_local_file()
+    local path = mp.get_property("path")
+    if not path or path == "" or common.is_url(path) then
+        return nil
+    end
     local full = utils.join_path(mp.get_property("working-directory") or "", path)
+    return to_win_path(full)
+end
+
+local function get_initial_dir()
+    local full = get_current_local_file()
+    if not full then
+        return ""
+    end
     local dir = select(1, utils.split_path(full))
     if not dir or dir == "" then
         return ""
@@ -85,4 +106,55 @@ mp.register_script_message("open-dialog/folder", function()
     open_dialog("folder", function(lines)
         mp.commandv("loadfile", lines[1], "replace")
     end)
+end)
+
+mp.register_script_message("open-dialog/subtitles", function()
+    if mp.get_property_bool("idle-active", true) then
+        mp.osd_message("请先打开视频再加载外挂字幕", 3)
+        return
+    end
+    open_dialog("subs", function(files)
+        mp.commandv("sub-add", files[1], "select")
+        for i = 2, #files do
+            mp.commandv("sub-add", files[i], "auto")
+        end
+        local _, fname = utils.split_path(files[1])
+        if #files == 1 then
+            mp.osd_message("已加载外挂字幕：" .. tostring(fname or files[1]), 3)
+        else
+            mp.osd_message(string.format("已加载 %d 个外挂字幕，已选中：%s", #files, tostring(fname or files[1])), 3)
+        end
+    end)
+end)
+
+mp.register_script_message("open-dialog/reveal-file", function()
+    local path = mp.get_property("path")
+    if not path or path == "" or common.is_url(path) then
+        mp.osd_message("当前没有可定位的本地文件", 3)
+        return
+    end
+    local raw_full = utils.join_path(mp.get_property("working-directory") or "", path)
+    if not common.file_exists(raw_full) then
+        mp.osd_message("当前没有可定位的本地文件", 3)
+        return
+    end
+    mp.command_native_async({
+        name = "subprocess",
+        playback_only = false,
+        detach = true,
+        args = { "explorer.exe", "/select," .. to_win_path(raw_full) },
+    }, function() end)
+end)
+
+mp.register_script_message("open-dialog/open-config-dir", function()
+    local cfg_dir = to_win_path(mp.command_native({"expand-path", "~~/"}))
+    if cfg_dir == "" then
+        cfg_dir = to_win_path(utils.join_path(common.get_exe_dir(), "portable_config"))
+    end
+    mp.command_native_async({
+        name = "subprocess",
+        playback_only = false,
+        detach = true,
+        args = { "explorer.exe", cfg_dir },
+    }, function() end)
 end)

@@ -270,7 +270,7 @@ jobs:
         with:
           tag_name: ${{ steps.package.outputs.release_tag }}
           target_commitish: ${{ github.sha }}
-          name: "mpv 简体中文汉化版 ${{ steps.package.outputs.release_tag }} (${{ steps.package.outputs.version }})"
+          name: ${{ steps.package.outputs.release_tag }}
           make_latest: true
           body_path: release_notes.md
           files: |

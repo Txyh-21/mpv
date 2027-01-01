@@ -197,6 +197,9 @@ local global_prefs = {
     auto_skip_oped = true,
     single_instance = true,
     pause_on_minimize = true,
+    screenshot_subtitles = true,
+    screenshot_clipboard = false,
+    interpolation = false,
 }
 local global_applying = false
 local global_save_timer = nil
@@ -231,15 +234,31 @@ end
 
 local SINGLE_PIPE_NAME = "\\\\.\\pipe\\mpv-zh-single-" .. fnv1a_32_norm_dir(common.get_exe_dir())
 
+local function apply_interpolation(enabled)
+    if enabled then
+        mp.set_property("video-sync", "display-resample")
+        mp.set_property_bool("interpolation", true)
+    else
+        mp.set_property_bool("interpolation", false)
+        if mp.get_property("video-sync") == "display-resample" then
+            mp.set_property("video-sync", "audio")
+        end
+    end
+end
+
 local function sync_pref_user_data()
     mp.set_property_number("user-data/zh-prefs/hold-speed", global_prefs.hold_speed)
     mp.set_property_bool("user-data/zh-prefs/auto-skip-oped", global_prefs.auto_skip_oped)
     mp.set_property_bool("user-data/zh-prefs/single-instance", global_prefs.single_instance)
     mp.set_property_bool("user-data/zh-prefs/pause-on-minimize", global_prefs.pause_on_minimize)
+    mp.set_property_bool("user-data/zh-prefs/screenshot-subtitles", global_prefs.screenshot_subtitles)
+    mp.set_property_bool("user-data/zh-prefs/screenshot-clipboard", global_prefs.screenshot_clipboard)
+    mp.set_property_bool("user-data/zh-prefs/interpolation", global_prefs.interpolation)
 end
 
 local function load_global_prefs()
     local parsed = common.read_json(GLOBAL_PREFS_PATH)
+    local has_saved_interp = false
     if parsed then
         global_applying = true
         if type(parsed.volume) == "number" then
@@ -260,7 +279,21 @@ local function load_global_prefs()
         if type(parsed.pause_on_minimize) == "boolean" then
             global_prefs.pause_on_minimize = parsed.pause_on_minimize
         end
+        if type(parsed.screenshot_subtitles) == "boolean" then
+            global_prefs.screenshot_subtitles = parsed.screenshot_subtitles
+        end
+        if type(parsed.screenshot_clipboard) == "boolean" then
+            global_prefs.screenshot_clipboard = parsed.screenshot_clipboard
+        end
+        if type(parsed.interpolation) == "boolean" then
+            global_prefs.interpolation = parsed.interpolation
+            has_saved_interp = true
+            apply_interpolation(global_prefs.interpolation)
+        end
         global_applying = false
+    end
+    if not has_saved_interp then
+        global_prefs.interpolation = mp.get_property_bool("interpolation", false)
     end
     sync_pref_user_data()
 end
@@ -285,6 +318,9 @@ local function flush_global_prefs()
         auto_skip_oped = global_prefs.auto_skip_oped,
         single_instance = global_prefs.single_instance,
         pause_on_minimize = global_prefs.pause_on_minimize,
+        screenshot_subtitles = global_prefs.screenshot_subtitles,
+        screenshot_clipboard = global_prefs.screenshot_clipboard,
+        interpolation = global_prefs.interpolation,
     })
 end
 
@@ -659,6 +695,32 @@ mp.register_script_message("video-prefs/toggle-pause-on-minimize", function()
     if not global_prefs.pause_on_minimize then
         minimize_auto_paused = false
     end
+    sync_pref_user_data()
+    global_dirty = true
+    flush_global_prefs()
+end)
+
+mp.register_script_message("video-prefs/toggle-screenshot-subtitles", function()
+    global_prefs.screenshot_subtitles = not global_prefs.screenshot_subtitles
+    sync_pref_user_data()
+    global_dirty = true
+    flush_global_prefs()
+end)
+
+mp.register_script_message("video-prefs/set-screenshot-clipboard", function(val)
+    local enabled = (val == "true" or val == "yes" or val == "1")
+    if global_prefs.screenshot_clipboard == enabled then
+        return
+    end
+    global_prefs.screenshot_clipboard = enabled
+    sync_pref_user_data()
+    global_dirty = true
+    flush_global_prefs()
+end)
+
+mp.register_script_message("video-prefs/toggle-interpolation", function()
+    global_prefs.interpolation = not global_prefs.interpolation
+    apply_interpolation(global_prefs.interpolation)
     sync_pref_user_data()
     global_dirty = true
     flush_global_prefs()

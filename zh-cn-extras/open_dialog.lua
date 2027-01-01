@@ -186,7 +186,7 @@ mp.register_script_message("open-dialog/assoc-unregister", function()
 end)
 
 local clip_seq = 0
-mp.register_script_message("open-dialog/screenshot-clipboard", function(mode)
+local function take_screenshot_to_clipboard(flags)
     if not mp.get_property_native("current-tracks/video") then
         mp.osd_message("当前没有可截图的视频画面", 3)
         return
@@ -195,7 +195,6 @@ mp.register_script_message("open-dialog/screenshot-clipboard", function(mode)
         mp.osd_message("未找到 mpv-helper.exe，无法复制到剪贴板", 4)
         return
     end
-    local flags = (mode == "video") and "video" or "subtitles"
     clip_seq = clip_seq + 1
     local temp_root = ((os.getenv("TEMP") or os.getenv("TMP") or "."):gsub("[/\\]+$", ""))
     local tmp_png = utils.join_path(
@@ -224,4 +223,24 @@ mp.register_script_message("open-dialog/screenshot-clipboard", function(mode)
             mp.osd_message("复制截图到剪贴板失败", 3)
         end
     end)
+end
+
+mp.register_script_message("open-dialog/screenshot-clipboard", function(mode)
+    local flags = (mode == "video") and "video" or "subtitles"
+    take_screenshot_to_clipboard(flags)
+end)
+
+mp.register_script_message("open-dialog/screenshot-smart", function()
+    if not mp.get_property_native("current-tracks/video") then
+        mp.osd_message("当前没有可截图的视频画面", 3)
+        return
+    end
+    local include_subs = mp.get_property_bool("user-data/zh-prefs/screenshot-subtitles", true)
+    local to_clipboard = mp.get_property_bool("user-data/zh-prefs/screenshot-clipboard", false)
+    local flags = include_subs and "subtitles" or "video"
+    if to_clipboard then
+        take_screenshot_to_clipboard(flags)
+    else
+        mp.commandv("screenshot", flags)
+    end
 end)
